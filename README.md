@@ -1,6 +1,6 @@
 # choir-notes-server
 
-The score-reading server used by a choir practice app for Android. It takes a photo of a page of
+The score-reading server used by **ChoirNote: Choir Practice**, an Android app for choir singers. It takes a photo of a page of
 sheet music (or a page of a PDF turned into a picture) and returns the notes, parts and words it
 reads, so the app can play each voice part.
 
