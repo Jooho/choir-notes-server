@@ -10,16 +10,12 @@ It is built on [homr](https://github.com/liebharc/homr) (optical music recogniti
 
 ## Run it
 
-    cp .env.example .env        # then put your own long secret in CHOIR_API_KEY
-    docker compose up -d --build
-
-The server listens on port 8000.
+    docker build -t choir-notes-server .
+    docker run -e CHOIR_API_KEY=your-own-long-secret -p 8000:8000 choir-notes-server
 
 - `GET /health` — is it up
 - `POST /analyze` — form field `photo`, header `X-API-Key`: read a page
 - `POST /layout` — form field `photo`, header `X-API-Key`: a quick look for song headings on a page
-
-A machine with 4 CPU cores and 16 GB of memory is enough.
 
 ## Tests
 
