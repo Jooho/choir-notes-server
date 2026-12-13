@@ -1,0 +1,491 @@
+"""Sheet-music photo -> four-part practice data.
+
+One request, one answer: the phone uploads a photo, gets back everything it
+needs, and the photo is deleted. Nothing is kept on this machine.
+"""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from .convert import musicxml_to_song
+from .headings import find_headings
+from .page import tidy_title, words_to_sing
+from .regroup import misgrouped, well_grouped
+from .lyrics import (_marking, add_lyrics, given_words, korean_title_lines, read_korean_text, read_text, share_with_alto,
+                     staff_labels, straighten, words_between_staves)
+
+API_KEY = os.environ.get("CHOIR_API_KEY", "")
+MAX_UPLOAD_BYTES = int(os.environ.get("CHOIR_MAX_UPLOAD_MB", "20")) * 1024 * 1024
+TIMEOUT_SECONDS = int(os.environ.get("CHOIR_TIMEOUT_SECONDS", "600"))
+READ_LYRICS = os.environ.get("CHOIR_LYRICS", "1") != "0"
+MAX_PIXELS = int(os.environ.get("CHOIR_MAX_MEGAPIXELS", "60")) * 1_000_000
+MAX_WAITING = int(os.environ.get("CHOIR_MAX_WAITING", "8"))
+# The app's access code is in every copy of the app, so it stops nobody who wants in.
+# What protects the server is this: how many photos one internet address may send in an hour (0 = no limit).
+MAX_PER_HOUR = int(os.environ.get("CHOIR_MAX_PER_HOUR", "60"))
+# The quick look at a page before it is read (POST /layout) costs a second or two and is counted
+# apart: a person crops a page or two for every photo that is read (0 = no limit).
+LAYOUT_PER_HOUR = int(os.environ.get("CHOIR_LAYOUT_PER_HOUR", "600"))
+LAYOUT_MAX_WAITING = int(os.environ.get("CHOIR_LAYOUT_MAX_WAITING", "8"))
+# The looks run one at a time on a thread of their own: waiting looks never take the threads
+# the reading of photos (and its text reader) runs on.
+_looker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="layout")
+# Maintenance: the server stays up and says so, but takes no photos.
+# Either start it with CHOIR_MAINTENANCE=1, or create this file while it runs (and delete it afterwards).
+# What the app shows meanwhile can be written into the file (or CHOIR_MAINTENANCE_MESSAGE):
+# plain text for everyone, or one line per language: "ko: ...", "en: ...", "es: ...".
+MAINTENANCE = os.environ.get("CHOIR_MAINTENANCE", "0") == "1"
+MAINTENANCE_MESSAGE = os.environ.get("CHOIR_MAINTENANCE_MESSAGE", "")
+MAINTENANCE_FILE = Path(os.environ.get("CHOIR_MAINTENANCE_FILE", "/tmp/choir-maintenance"))
+ALLOWED_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+log = logging.getLogger("choir")
+if not log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(levelname)s:     %(message)s"))
+    log.addHandler(_handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+app = FastAPI(title="ChoirNote server", docs_url=None, redoc_url=None)
+# The phone app runs in a web view, so its requests come from another origin.
+# Every analysis still needs the secret key, so any origin may ask.
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST"], allow_headers=["X-API-Key"])
+# An old home computer can only afford one analysis at a time (about 1.6 GB of memory each).
+_one_at_a_time = asyncio.Lock()
+_waiting = 0  # photos in this server: the one being read and those in line behind it
+_recent: deque[float] = deque(maxlen=10)  # how long the last photos took, in seconds
+
+
+_asked: dict[str, deque[float]] = {}  # internet address -> when its recent photos arrived
+_looked: dict[str, deque[float]] = {}  # the same for the quick looks (POST /layout)
+_last_sweep = float("-inf")  # when quiet addresses were last forgotten
+_layout_waiting = 0  # quick looks in this server now
+
+
+def _caller(request: Request) -> str:
+    """The phone's address. Behind a tunnel or proxy the real one is in a header."""
+    for name in ("cf-connecting-ip", "x-real-ip"):
+        if request.headers.get(name):
+            return request.headers[name].strip()
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _over_limit(address: str, now: float | None = None, book: dict | None = None, limit: int | None = None) -> bool:
+    """Counts this photo for the address; true when it has had its share for the hour.
+    `book` and `limit`: another count kept apart (the quick looks), instead of the photos read."""
+    book = _asked if book is None else book
+    limit = MAX_PER_HOUR if limit is None else limit
+    if limit <= 0:
+        return False
+    now = time.monotonic() if now is None else now
+    times = book.setdefault(address, deque())
+    while times and now - times[0] > 3600:
+        times.popleft()
+    if len(times) >= limit:
+        return True
+    times.append(now)
+    _forget_quiet(now)
+    return False
+
+
+def _forget_quiet(now: float) -> None:
+    """Forgets addresses quiet for an hour, at most once a minute: the privacy policy says about one hour."""
+    global _last_sweep
+    if now - _last_sweep < 60:
+        return
+    _last_sweep = now
+    for book in (_asked, _looked):
+        for key in [k for k, v in book.items() if not v or now - v[-1] > 3600]:
+            del book[key]
+
+
+def _maintenance() -> bool:
+    return MAINTENANCE or MAINTENANCE_FILE.exists()
+
+
+def _messages() -> dict:
+    """The owner's own words for why no photos are taken: {"all": text} or {"ko": text, "en": text, ...}."""
+    text = MAINTENANCE_MESSAGE
+    try:
+        if MAINTENANCE_FILE.exists():
+            text = MAINTENANCE_FILE.read_text(encoding="utf-8", errors="replace")[:2000] or text
+    except OSError:
+        pass
+    messages: dict[str, str] = {}
+    plain: list[str] = []
+    for line in text.replace("\\n", "\n").splitlines():
+        line = line.strip()
+        language, colon, rest = line.partition(":")
+        if colon and len(language) == 2 and language.isalpha() and language.islower() and rest.strip():
+            messages[language] = rest.strip()[:400]
+        elif line:
+            plain.append(line)
+    if plain:
+        messages["all"] = " ".join(plain)[:400]
+    return messages
+
+
+def _load() -> dict:
+    """How busy this server is. A balancer in front of several servers can read the same numbers."""
+    running = 1 if _one_at_a_time.locked() else 0
+    average = round(sum(_recent) / len(_recent), 1) if _recent else 60.0
+    state = "maintenance" if _maintenance() else "busy" if _waiting >= MAX_WAITING else "ok"
+    return {
+        **({"messages": _messages()} if state == "maintenance" and _messages() else {}),
+        "state": state,  # ok | busy | maintenance
+        "running": running,
+        "waiting": max(0, _waiting - running),
+        "maxWaiting": MAX_WAITING,
+        "averageSeconds": average,
+        "waitSeconds": round(_waiting * average),  # before a photo sent now would start
+    }
+
+
+def _refuse(status: int, reason: str, message: str, retry_after: int) -> JSONResponse:
+    """A refusal the app can tell apart: `reason` is busy or maintenance."""
+    return JSONResponse(
+        {"detail": message, "reason": reason, "retryAfter": retry_after, **({"messages": _messages()} if reason == "maintenance" else {})},
+        status_code=status, headers={"Retry-After": str(retry_after)},
+    )
+
+
+def _picture_kind(head: bytes) -> str | None:
+    """The kind of picture, told from its first bytes and not from its name."""
+    if head.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "WEBP"
+    return None
+
+
+def _check_picture(image: Path) -> None:
+    """Only real JPG, PNG and WEBP pictures of a sensible size reach the recognition engine."""
+    with image.open("rb") as file:
+        kind = _picture_kind(file.read(16))
+    if kind is None:
+        raise HTTPException(415, "Send a JPG, PNG or WEBP photo.")
+    from PIL import Image
+    try:
+        with Image.open(image, formats=[kind]) as picture:  # reads the header only
+            width, height = picture.size
+    except Exception:
+        raise HTTPException(415, "Send a JPG, PNG or WEBP photo.")
+    if width * height > MAX_PIXELS:
+        raise HTTPException(413, "The photo is too large.")
+
+
+def _check_key(sent: str | None) -> None:
+    if not API_KEY:
+        raise HTTPException(503, "The server has no CHOIR_API_KEY set. Set one and restart.")
+    if not sent or not hmac.compare_digest(sent.encode(), API_KEY.encode()):
+        raise HTTPException(401, "Wrong or missing X-API-Key.")
+
+
+async def _run_engine(image: Path) -> Path:
+    """Read the photo; when the staves were tied together wrongly, read it once more in pairs."""
+    result = await _run_engine_once(image)
+    if _read_layout(result) or _read_hymn(result):
+        return result  # a choir page with piano, or a hymnal page: its staves were grouped on purpose
+    loop = asyncio.get_running_loop()
+    if not await loop.run_in_executor(None, misgrouped, str(result)):
+        return result
+    first = result.read_text(encoding="utf-8")
+    try:
+        again = await _run_engine_once(image, pairs=True)
+        if await loop.run_in_executor(None, well_grouped, str(again)):
+            log.info("staves were grouped in threes; read again in pairs")
+            return again
+    except HTTPException as error:
+        if error.status_code != 422:
+            raise
+    result.write_text(first, encoding="utf-8")  # the second reading was no better
+    return result
+
+
+async def _run_engine_once(image: Path, pairs: bool = False) -> Path:
+    """Run the recognition engine as its own program; it writes a .musicxml next to the image.
+
+    It is started through reader.py, which leaves the engine alone on a hymn page and, on a
+    choir page with piano, writes the sung staves only, a .layout.json and, for the piano,
+    a .piano.musicxml of its own (see _piano_file)."""
+    program = [str(Path(__file__).with_name("engine.py" if pairs else "reader.py"))]
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, *program, str(image), "--no-title",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await asyncio.wait_for(process.communicate(), TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        process.kill()
+        raise HTTPException(504, "Reading the score took too long. Try a smaller or clearer photo.")
+    result = image.with_suffix(".musicxml")
+    if process.returncode != 0 or not result.exists():
+        # The details stay in the server's own log; the phone only needs to know it did not work.
+        log.warning("engine failed: %s", (stderr.decode(errors="replace").strip().splitlines()[-1:] or ["no details"])[0][:300])
+        raise HTTPException(422, "Could not read a score from this photo.")
+    return result
+
+
+def _layout_file(musicxml: Path) -> Path:
+    return musicxml.with_suffix(".layout.json")
+
+
+def _read_layout(musicxml: Path) -> dict | None:
+    """What reader.py noted about a choir page with piano; None for every other page.
+    It lies next to the .musicxml, so it always belongs to the picture that was really read
+    (the upright one when the photo was turned first)."""
+    try:
+        layout = json.loads(_layout_file(musicxml).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return layout if isinstance(layout, dict) and layout.get("kind") == "choir" else None
+
+
+def _read_hymn(musicxml: Path) -> dict | None:
+    """What reader.py noted about a hymnal page it grouped itself (see page.py); None for every other page."""
+    try:
+        layout = json.loads(_layout_file(musicxml).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return layout if isinstance(layout, dict) and layout.get("kind") == "hymn" else None
+
+
+def _note_words(image: Path, words: list[dict]) -> None:
+    """Leaves the words read off a picture next to it, for reader.py: the names printed beside
+    the staves ("Descant", "Melody") say which staves are sung. Deleted with the picture."""
+    try:
+        image.with_suffix(".words.json").write_text(json.dumps(
+            [{key: word[key] for key in ("text", "left", "right", "top", "bottom", "score") if key in word}
+             for word in words if isinstance(word, dict)]), encoding="utf-8")
+    except (OSError, TypeError, ValueError, KeyError):
+        pass
+
+
+def _piano_file(musicxml: Path) -> str | None:
+    """The file reader.py wrote for the piano under the choir, when it read one (see reader.py)."""
+    piano = musicxml.with_suffix(".piano.musicxml")
+    return str(piano) if piano.exists() else None
+
+
+def _read_seen(musicxml: Path, words: list[dict]) -> dict | None:
+    """For a page that is not a choir page with piano: what is needed to tell a piano piece with
+    no singers from a hymn (see piano_solo in layout.py). reader.py noted how the staves are
+    joined and where they lie; the words of the page say whether anything is sung between them.
+    None when nothing was noted, or no text at all was read off the page (then the reader may
+    simply have failed): the page is a hymn as always."""
+    if not words:
+        return None
+    try:
+        noted = json.loads(_layout_file(musicxml).read_text(encoding="utf-8"))
+        if not isinstance(noted, dict) or noted.get("kind") != "plain":
+            return None
+        return {"joins": noted["joins"], "words": words_between_staves(noted["staves"], words)}
+    except Exception:
+        return None
+
+
+@app.get("/health")
+async def health() -> dict:
+    return {"ok": True, "busy": _one_at_a_time.locked(), **_load()}
+
+
+@app.post("/analyze")
+async def analyze(request: Request, photo: UploadFile = File(...), words: str | None = Form(default=None),
+                  x_api_key: str | None = Header(default=None)) -> dict:
+    global _waiting
+    _check_key(x_api_key)
+    # Said before any work is done, so the app can tell the person at once.
+    if _maintenance():
+        return _refuse(503, "maintenance", "The server is being looked after. Try again later.", 600)
+    if _waiting >= MAX_WAITING:
+        log.info("turned a photo away: %d already here", _waiting)
+        return _refuse(429, "busy", "Too many photos are waiting. Try again in a few minutes.", max(30, min(600, round(_load()["averageSeconds"]))))
+    if _over_limit(_caller(request)):
+        log.info("turned a photo away: this address has had %d in the last hour", MAX_PER_HOUR)
+        return _refuse(429, "limit", "Too many photos from this address. Try again in an hour.", 3600)
+    suffix = Path(photo.filename or "").suffix.lower()
+    if suffix not in ALLOWED_SUFFIXES:
+        raise HTTPException(415, "Send a JPG, PNG or WEBP photo.")
+
+    workdir = Path(tempfile.mkdtemp(prefix="choir-"))
+    try:
+        image = workdir / f"photo{suffix}"
+        size = 0
+        with image.open("wb") as out:
+            while chunk := await photo.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, "The photo is too large.")
+                out.write(chunk)
+        if size == 0:
+            raise HTTPException(400, "The photo is empty.")
+
+        _check_picture(image)
+        # Said at once: the usual request line only appears when the answer is sent.
+        log.info("photo received (%.1f MB), reading it now; %d waiting before it", size / 1e6, _waiting)
+
+        if _waiting >= MAX_WAITING:  # others arrived while this photo was being received
+            return _refuse(429, "busy", "Too many photos are waiting. Try again in a few minutes.", max(30, min(600, round(_load()["averageSeconds"]))))
+        started = time.monotonic()
+        sent_words = words
+        words: list[dict] = []
+        _waiting += 1
+        try:
+            async with _one_at_a_time:
+                began = time.monotonic()
+                loop = asyncio.get_running_loop()
+                upright = None
+                read_image = image  # the picture the engine really read: words and layout belong to it
+                # A page drawn from a PDF may come with its words as text: exact, where reading them
+                # off the picture is not. Such a page is upright already, and nothing is read from it.
+                given = given_words(sent_words, str(image)) if READ_LYRICS else None
+                if given:
+                    words = given
+                    log.info("the page came with its words (%d pieces of text)", len(given))
+                elif READ_LYRICS:
+                    # The words are read by a second, smaller reader; it never fails the analysis.
+                    # Its lines also show how far the photo is tilted: a page turned upright
+                    # is read much better, notes and words alike.
+                    words = await loop.run_in_executor(None, read_text, str(image))
+                    upright = await loop.run_in_executor(None, straighten, str(image), words)
+                _note_words(image, words)
+                if upright:
+                    try:
+                        # Read before the notes: the names beside the staves help to group them.
+                        upright_words = await loop.run_in_executor(None, read_text, upright)
+                        _note_words(Path(upright), upright_words)
+                        musicxml = await _run_engine(Path(upright))
+                        words = upright_words
+                        read_image = Path(upright)
+                        log.info("photo was tilted; turned it upright first")
+                    except HTTPException as error:
+                        if error.status_code != 422:
+                            raise
+                        musicxml = await _run_engine(image)
+                else:
+                    musicxml = await _run_engine(image)
+                layout = _read_layout(musicxml)
+                if layout and READ_LYRICS and not given:
+                    # A choir page is full of notes and short of words, and the usual reader then
+                    # sometimes misses that the words are Korean. The Korean reader is asked
+                    # directly; on a page without Korean that is one look, and the words stay.
+                    korean = await loop.run_in_executor(None, read_korean_text, str(read_image))
+                    if korean:
+                        words = korean
+                    else:  # a Korean title over a page of other words: kept to find the title by
+                        words = words + korean_title_lines(str(read_image), words)
+                _recent.append(time.monotonic() - began)
+        finally:
+            _waiting -= 1
+        try:
+            # Without a text reader nobody knows whether words stand between the staves: no guess then.
+            # Looking through the words is work like the reading before it: done beside the
+            # server's own thread, so other requests are answered meanwhile.
+            seen = (await asyncio.get_running_loop().run_in_executor(None, _read_seen, musicxml, words)
+                    if READ_LYRICS and not layout else None)
+            hymn = None if layout else _read_hymn(musicxml)
+            song = musicxml_to_song(str(musicxml), layout, seen, _piano_file(musicxml) if layout else None,
+                                    hymn=hymn)
+        except Exception as error:  # the engine wrote something music21 cannot make sense of
+            log.warning("could not understand the engine's answer: %s", error)
+            raise HTTPException(422, "The score was read but could not be understood.")
+        choir = song.get("layout") == "choir"
+        # A page of a choir piece may show the choir resting all the way: that is still a page of the song.
+        if not any(part["notes"] for part in song["parts"]) and not (choir and song["measures"]):
+            raise HTTPException(422, "No notes were found in this photo.")
+        song["musicxml"] = musicxml.read_text(encoding="utf-8")
+        if choir:
+            try:  # the names printed left of the staves ("S", "B"); never worth failing for
+                for staff, label in zip(song["staves"], staff_labels(layout, [w for w in words if not w.get("title_only")])):
+                    staff["label"] = label
+            except Exception:
+                pass
+        try:
+            if hymn:  # a hymnal page: names, marks, credits and a descant's words are no words to sing
+                # Marks printed among the words ("p", "rit.", "e dim."): not words either.
+                words = [word for word in words_to_sing(words, hymn) if not _marking(word.get("text", ""))]
+            # On a hymnal page reader.py grouped itself every part is a staff of its own: the words
+            # between the upper and the lower staff of a choir system belong to the upper one.
+            add_lyrics(song, song["musicxml"], words, layout if choir else None,
+                       parts_as_staves=bool(hymn and hymn.get("voices") in ("choir", "parts")))
+            if hymn and hymn.get("voices") == "choir":
+                share_with_alto(song)
+        except Exception:  # words are a bonus; the notes are what matters
+            pass
+        song["title"] = tidy_title(song.get("title")) or ""
+        song["analysisSeconds"] = round(time.monotonic() - started, 1)
+        log.info("photo read in %.1f s", song["analysisSeconds"])
+        return song
+    finally:
+        # The photo and everything derived from it leave this machine with the answer.
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+@app.post("/layout")
+async def page_layout(request: Request, photo: UploadFile = File(...), x_api_key: str | None = Header(default=None)) -> dict:
+    """A quick look at a page before it is read: where the songs on it begin (hymn number and
+    title), so the app can offer to cut a page that holds two songs. No notes are read; it takes
+    a second or two, and is counted apart from the photos read (CHOIR_LAYOUT_PER_HOUR)."""
+    global _layout_waiting
+    _check_key(x_api_key)
+    if _maintenance():
+        return _refuse(503, "maintenance", "The server is being looked after. Try again later.", 600)
+    if _layout_waiting >= LAYOUT_MAX_WAITING:
+        return _refuse(429, "busy", "Too many photos are waiting. Try again in a moment.", 10)
+    if _over_limit(_caller(request), book=_looked, limit=LAYOUT_PER_HOUR):
+        return _refuse(429, "limit", "Too many photos from this address. Try again in an hour.", 3600)
+    suffix = Path(photo.filename or "").suffix.lower()
+    if suffix not in ALLOWED_SUFFIXES:
+        raise HTTPException(415, "Send a JPG, PNG or WEBP photo.")
+    workdir = Path(tempfile.mkdtemp(prefix="choir-look-"))
+    _layout_waiting += 1
+    try:
+        image = workdir / f"photo{suffix}"
+        size = 0
+        with image.open("wb") as out:
+            while chunk := await photo.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, "The photo is too large.")
+                out.write(chunk)
+        if size == 0:
+            raise HTTPException(400, "The photo is empty.")
+        _check_picture(image)
+        began = time.monotonic()
+        try:
+            found = await asyncio.get_running_loop().run_in_executor(_looker, find_headings, str(image))
+        except Exception as error:  # a picture the reader cannot open: no headings, never a failure
+            log.warning("could not look at a page: %s", error)
+            from PIL import Image, ImageOps
+            try:
+                with Image.open(image) as opened:
+                    width, height = ImageOps.exif_transpose(opened).size
+            except Exception:
+                raise HTTPException(415, "Send a JPG, PNG or WEBP photo.")
+            found = {"headings": [], "height": int(height), "width": int(width)}
+        log.info("looked at a page in %.1f s: %d heading(s)", time.monotonic() - began, len(found["headings"]))
+        return found
+    finally:
+        _layout_waiting -= 1
+        shutil.rmtree(workdir, ignore_errors=True)
