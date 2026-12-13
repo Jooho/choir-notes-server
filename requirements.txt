@@ -4,3 +4,16 @@ python-multipart==0.0.32
 music21==10.5.2
 homr==0.7.1
 onnxruntime==1.20.1
+# The parts the ones above bring with them, held at the versions the tests ran with,
+# so a rebuild months later gets the same program and not whatever is newest that day.
+starlette==1.7.0
+pydantic==2.13.5
+rapidocr==3.10.0
+numpy==2.5.3
+pillow==12.3.0
+opencv-python-headless==4.14.0.94
+pypdfium2==5.14.0
+requests==2.34.2
+shapely==2.2.0
+omegaconf==2.4.0
+pyclipper==1.4.0

@@ -21,4 +21,5 @@ RUN useradd --system --no-create-home choir
 USER choir
 ENV HOME=/tmp
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+# At most this many connections at once: a crowd of slow uploads cannot tie the server up.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--limit-concurrency", "64", "--timeout-keep-alive", "5"]
