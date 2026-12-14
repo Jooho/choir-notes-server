@@ -1,0 +1,65 @@
+"""How reader.py puts the staves of a hymnal page into systems where the engine would get it wrong
+(made-up staves and readings; nothing of a real page)."""
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
+import reader  # noqa: E402
+
+
+def plan(*sizes):
+    systems, start = [], 0
+    for size in sizes:
+        members = list(range(start, start + size))
+        systems.append({"staves": members, "sung": members, "roles": {}})
+        start += size
+    return {"systems": systems, "slots": max(sizes), "voices": "parts" if max(sizes) > 2 else "choir", "descant": False,
+            "uniform": len(set(sizes)) == 1}
+
+
+def groups(*sizes):
+    return [SimpleNamespace(staffs=[object()] * size) for size in sizes]
+
+
+def test_the_engine_cutting_up_joined_systems_is_noticed():
+    assert reader._splits_joined(plan(2, 2, 2, 2), groups(1, 1, 1, 1, 1, 1))
+    assert not reader._splits_joined(plan(2, 2, 2, 2), groups(2, 2, 2, 2))
+    # The engine joining more than the plan saw (a brace the joins missed) is left to the engine.
+    assert not reader._splits_joined(plan(1, 1, 1, 1), groups(2, 2))
+    # A page of single staves: nothing joined to cut up.
+    assert not reader._splits_joined(plan(1, 1, 1), groups(1, 1, 1, 1))
+
+
+def line(clef):
+    return [SimpleNamespace(rhythm=clef), SimpleNamespace(rhythm="note_4")]
+
+
+def readings_for(page, clefs):
+    readings, number = [], 0
+    for system in page["systems"]:
+        read = {}
+        for index in system["sung"]:
+            read[index] = line(clefs[number])
+            number += 1
+        readings.append(read)
+    return readings
+
+
+def test_two_treble_and_bass_systems_taken_for_one_are_split():
+    page = plan(2, 2, 4)
+    clefs = ["clef_G2", "clef_F4"] * 4
+    split, readings = reader._split_stacked(page, readings_for(page, clefs))
+    assert [system["sung"] for system in split["systems"]] == [[0, 1], [2, 3], [4, 5], [6, 7]]
+    assert split["slots"] == 2 and split["voices"] == "choir"
+    assert [sorted(read) for read in readings] == [[0, 1], [2, 3], [4, 5], [6, 7]]
+
+
+def test_a_real_system_of_four_is_left_alone():
+    page = plan(4, 4)
+    clefs = ["clef_G2", "clef_G2", "clef_G2", "clef_F4"] * 2
+    assert reader._split_stacked(page, readings_for(page, clefs))[0] is page
+    # Four staves that do not read treble, bass, treble, bass among treble-bass systems: left as it is.
+    page = plan(2, 4)
+    clefs = ["clef_G2", "clef_F4", "clef_G2", "clef_G2", "clef_G2", "clef_F4"]
+    assert reader._split_stacked(page, readings_for(page, clefs))[0] is page

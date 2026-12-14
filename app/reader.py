@@ -326,7 +326,9 @@ def _hymn(ordered, found, picture, cleaned: bool):
     if not plan["systems"] or plan["slots"] > 4 or plan["slots"] < 1:
         return None
     if plan["uniform"] and not regrouped and not named:
-        return None  # the engine groups such a page well: left to it, as always
+        # The engine groups such a page well: left to it, as always, unless it splits up what is
+        # joined (see _group).
+        return {**plan, "engine": True}
     engine.eprint("layout: hymnal page,", plan["voices"], [len(s["sung"]) for s in plan["systems"]],
                   "descant dropped" if plan["descant"] else "")
     return plan
@@ -357,6 +359,15 @@ def _group(debug, staffs, brace_dot):
         except Exception as error:  # the page is left to the engine
             engine.eprint("layout: hymnal page could not be decided:", error)
             hymn = None
+        if hymn is not None and hymn.get("engine"):
+            grouped = _engine_group(debug, ordered if cleaned else staffs, brace_dot)
+            if not _splits_joined(hymn, grouped):
+                _seen.clear()
+                if found is not None:
+                    _seen.update(staffs=ordered, joins=found)
+                return grouped
+            engine.eprint("layout: the engine split up joined staves", [len(group.staffs) for group in grouped],
+                          "; the joins are followed:", [len(system["staves"]) for system in hymn["systems"]])
         if hymn is not None:
             _page["kind"] = "hymn"
             _page["staffs"] = ordered
@@ -372,6 +383,15 @@ def _group(debug, staffs, brace_dot):
     _page["staffs"] = ordered
     _page["systems"] = systems
     return [MultiStaff([ordered[index] for index in system["staves"]], []) for system in systems]
+
+
+def _splits_joined(plan: dict, grouped) -> bool:
+    """Whether the engine's own grouping cut up systems whose staves are joined at their left end:
+    the plan has systems of two or more staves throughout, and the engine made more, smaller ones
+    (it missed the braces; seen on a hymnal page with the neighbouring page at its edge)."""
+    want = [len(system["staves"]) for system in plan["systems"]]
+    sizes = [len(group.staffs) for group in grouped]
+    return len(want) >= 2 and min(want) >= 2 and len(sizes) > len(want) and min(sizes) < min(want)
 
 
 def _repair(debug, multi_staffs):
@@ -449,6 +469,37 @@ def _without_empty_measures(symbols) -> list:
     return result
 
 
+def _split_stacked(plan: dict, readings: list[dict]) -> tuple[dict, list[dict]]:
+    """Two systems taken for one: on a page whose systems are each a treble and a bass staff, a
+    "system" of four staves that read treble, bass, treble, bass is two of them, one above the other
+    (a slur or a bracket at the left end looked like a join; seen on a small screenshot). Split back."""
+    systems = plan["systems"]
+    sizes = [len(system["sung"]) for system in systems]
+    if len(systems) < 2 or 4 not in sizes or any(size not in (2, 4) for size in sizes) or sizes.count(2) < 1:
+        return plan, readings
+
+    def pattern(system, read):
+        return [bool(read.get(index)) and _is_bass(read[index]) for index in system["sung"]]
+
+    if any(pattern(system, read) != [False, True] for system, read in zip(systems, readings) if len(system["sung"]) == 2):
+        return plan, readings
+    if any(system["staves"] != system["sung"] or system.get("roles") for system in systems if len(system["sung"]) == 4):
+        return plan, readings
+    if any(pattern(system, read) != [False, True, False, True] for system, read in zip(systems, readings) if len(system["sung"]) == 4):
+        return plan, readings
+    new_systems, new_readings = [], []
+    for system, read in zip(systems, readings):
+        if len(system["sung"]) == 4:
+            for half in (system["sung"][:2], system["sung"][2:]):
+                new_systems.append({"staves": list(half), "sung": list(half), "roles": {}})
+                new_readings.append({index: read[index] for index in half})
+        else:
+            new_systems.append(system)
+            new_readings.append(read)
+    engine.eprint("layout: a system of four staves is two systems of a treble and a bass staff; split")
+    return {**plan, "systems": new_systems, "slots": 2, "voices": "choir", "uniform": True}, new_readings
+
+
 def _read_hymn(debug, image, config, page_to_input_image):
     """A hymnal page as page.py planned it: each sung staff read on its own and put in its voice
     slot; a slot a system does not show rests for as many measures as the system has.
@@ -468,6 +519,8 @@ def _read_hymn(debug, image, config, page_to_input_image):
             read[index] = parse_staff_image(debug, number, staffs[index], image, regions, config, page_to_input_image)
             number += 1
         readings.append(read)
+    plan, readings = _split_stacked(plan, readings)
+    slots = plan["slots"]
     has_bass = any(_is_bass(line) for read in readings for line in read.values() if line)
     voices_kind = plan["voices"]
     if voices_kind == "choir" and not has_bass:
@@ -503,6 +556,9 @@ def _read_hymn(debug, image, config, page_to_input_image):
         gone = [index for index in system["staves"] if index not in sung]
         report.append({
             "measures": _measures(shown),
+            # How many measures each sung staff was read with: staves of one line must agree (a
+            # barline missed on one of them shows here; see oddities.merged_measure).
+            "counts": [_measures(lines[place]) for place in places],
             "places": places,
             "roles": [roles.get(index) for index in sung],
             # On a choir page, a system with the melody alone: only the soprano sings it.

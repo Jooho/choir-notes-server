@@ -26,6 +26,7 @@ from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 
 from .convert import musicxml_to_song
 from .headings import find_headings
+from .oddities import look as odd_readings
 from .page import tidy_title, words_to_sing
 from .regroup import misgrouped, well_grouped
 from .lyrics import (_marking, add_lyrics, given_words, korean_title_lines, read_korean_text, read_text, share_with_alto,
@@ -402,6 +403,13 @@ def _make_song(musicxml: Path, layout: dict | None, words: list[dict]) -> dict:
         if hymn and hymn.get("voices") == "choir":
             share_with_alto(song)
     except Exception:  # words are a bonus; the notes are what matters
+        pass
+    try:  # readings that look wrong, said so the app can show where to look (docs/api.md, doubts)
+        known = {(doubt["measure"], doubt.get("reason")) for doubt in song.get("doubts", [])}
+        found = [doubt for doubt in odd_readings(song, hymn or layout) if (doubt["measure"], doubt["reason"]) not in known]
+        if found:
+            song["doubts"] = sorted(song.get("doubts", []) + found, key=lambda doubt: doubt["measure"])
+    except Exception:  # only a warning: never worth losing the page for
         pass
     song["title"] = tidy_title(song.get("title")) or ""
     return song

@@ -1755,6 +1755,8 @@ def read_text(image_path: str) -> list[dict]:
 # for a page), and more sheets of fewer strips found nothing more on the test pages.
 STRIPS_PER_SHEET = 40
 SURE_ROW_END = 0.95
+ROW_END_LETTERS = 32  # letters smaller than this (pixels high) are made this size for the second look
+ROW_END_REACH = 10  # how far right of a row's last word to look, in heights of its letters
 
 
 def _row_ends(reader, picture, items: list[dict]) -> list[dict]:
@@ -1789,13 +1791,24 @@ def _row_ends(reader, picture, items: list[dict]) -> list[dict]:
             size = last["height"]
             if last["right"] > reach - 3 * size:
                 continue
-            x0, x1 = int(max(0, last["left"], last["right"] - 5 * size)), int(min(width, reach + 2 * size))
+            # No further than a few words' width: a long strip runs into the music (or, from the words
+            # of a neighbouring page at the edge, across the whole page), and the reader then sees
+            # nothing small on the sheet at all.
+            x0 = int(max(0, last["left"], last["right"] - 5 * size))
+            x1 = int(min(width, reach + 2 * size, last["right"] + ROW_END_REACH * size))
             y0, y1 = int(max(0, last["top"] - 0.5 * size)), int(min(height, last["bottom"] + 0.5 * size))
             if x1 - x0 < 2 * size or y1 <= y0:
                 continue
-            strip = cv2.copyMakeBorder(picture[y0:y1, x0:x1], pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+            piece = picture[y0:y1, x0:x1]
+            # Small letters (a small photo or a screenshot) are made the size the reader reads best,
+            # and the margin is plain paper: a copied edge drags notes and stems into stripes.
+            grow = max(1.0, ROW_END_LETTERS / max(size, 1.0))
+            if grow > 1.0:
+                piece = cv2.resize(piece, None, fx=grow, fy=grow, interpolation=cv2.INTER_CUBIC)
+            paper = [int(v) for v in np.percentile(piece.reshape(-1, piece.shape[2]), 90, axis=0)]
+            strip = cv2.copyMakeBorder(piece, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=paper)
             strips.append(strip)
-            places.append((last, x0, y0, stacked))
+            places.append((last, x0, y0, stacked, grow, paper))
             stacked += strip.shape[0]
         if not strips:
             return items
@@ -1808,21 +1821,22 @@ def _row_ends(reader, picture, items: list[dict]) -> list[dict]:
             for i in group:
                 top = places[i][3] - base
                 sheet[top:top + strips[i].shape[0], :strips[i].shape[1]] = strips[i]
-                sheet[top:top + strips[i].shape[0], strips[i].shape[1]:] = strips[i][:, -1:]  # the paper goes on
+                sheet[top:top + strips[i].shape[0], strips[i].shape[1]:] = places[i][5]  # the paper goes on
             read += [(item, base) for item in _boxes(reader(sheet), 1.0)]
         found: list[dict] = []
         for item, base in read:
             item.pop("places", None)
             item["y"] += base
             index = max(i for i, place in enumerate(places) if place[3] <= item["y"])
-            last, x0, y0, top = places[index]
+            last, x0, y0, top, grow, _ = places[index]
             item["top"] += base
             item["bottom"] += base
             size = last["height"]
             for key in ("left", "right"):
-                item[key] = round(item[key] + x0 - pad, 1)
+                item[key] = round((item[key] - pad) / grow + x0, 1)
             for key in ("top", "bottom", "y"):
-                item[key] = round(item[key] - top + y0 - pad, 1)
+                item[key] = round((item[key] - top - pad) / grow + y0, 1)
+            item["height"] = round(item["height"] / grow, 1)
             # Only what is read clearly: a strip of paper with a slur or a mark in it gives stray letters.
             if (item["score"] >= SURE_ROW_END and any(ch.isalpha() for ch in item["text"])
                     and item["left"] > last["right"] + 0.3 * size and abs(item["y"] - last["y"]) < 0.6 * size
