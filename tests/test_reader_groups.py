@@ -86,3 +86,27 @@ def test_a_thin_faint_line_between_two_staves_is_a_join():
     picture[100:200, 52:54] = 215        # thin and only a little darker than the paper
     assert reader._drawn_between(picture, upper, lower, 60.0)
     assert reader._drawn_between(None, upper, lower, 60.0)   # no picture: the engine is believed
+
+
+def _score(*parts):
+    import xml.etree.ElementTree as ET
+    return ET.fromstring("<score-partwise>" + "".join(
+        '<part id="P%d">%s</part>' % (index, "".join('<measure number="%d">%s</measure>' % (number, inside)
+                                                    for number, inside in enumerate(measures, start=1)))
+        for index, measures in enumerate(parts, start=1)) + "</score-partwise>")
+
+
+def test_a_first_measure_with_nothing_in_it_is_taken_away():
+    # A line that begins with a repeat sign: the engine writes clef, key and time as a measure of their own.
+    note = "<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration></note>"
+    start = "<attributes><time><beats>4</beats><beat-type>4</beat-type></time></attributes>"
+    score = _score([start, "<barline/>" + note, note], [start, note, note])
+    assert reader._without_empty_start(score)
+    for part in score.iter("part"):
+        measures = part.findall("measure")
+        assert [measure.get("number") for measure in measures] == ["1", "2"]
+        assert measures[0][0].tag == "attributes" and measures[0].find("note") is not None
+    # One part sings in the first measure: it is a real measure, and stays.
+    score = _score([start, note], [start + note, note])
+    assert not reader._without_empty_start(score)
+    assert len(next(score.iter("part")).findall("measure")) == 2

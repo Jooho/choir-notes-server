@@ -594,6 +594,9 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
 _SECTION = re.compile(r"^\s*(?:verses?|refrain|chorus|antiphon|response|descant)\s*\d*(?:\s*[-–,&]\s*\d+)*\s*[:.]", re.I)
 _SINGERS = re.compile(r"^\s*(?:cantor|choir|all|assembly|congregation|leader|soloist|men|women)"
                       r"(?:\s*[/&]\s*(?:cantor|choir|all|assembly|congregation|leader|soloist|men|women))+\s*[:.]?\s*$", re.I)
+# The names of the voices printed at a staff, and nothing else: "Soprano", "Alto/Contralto", "Tenor & Bass".
+_VOICE_NAME = r"(?:sopran[oi]?|mezzo|alt[oi]?|contralt[oi]?|tenor(?:e|es)?|bar[ií]tono?|baritone|bass(?:es)?|bajo|bassi?)"
+_VOICES = re.compile(rf"^\s*{_VOICE_NAME}(?:\s*[/&,]\s*{_VOICE_NAME})*\s*[:.]?\s*$", re.I)
 # Where to go on: "D.C.", "D.S. al Coda", "D.C. al fine", "to Verses", "Fine".
 _GO_ON = re.compile(r"^\s*(?:D\.?\s*[CS]\.?(?:\s+al\s+\w+)?|to\s+(?:verses?|refrain|coda)|fine)\s*[.:]?\s*$", re.I)
 # The lines under the last line of music that say whose the song is.
@@ -627,7 +630,7 @@ def _direction(text: str) -> bool:
     """Is this read line a direction of the page (how loud, who sings, where to go on) and no words to sing?"""
     if any(_hangul(ch) for ch in text):
         return False
-    return bool(_marking(text) or _SECTION.match(text) or _SINGERS.match(text) or _GO_ON.match(text))
+    return bool(_marking(text) or _SECTION.match(text) or _SINGERS.match(text) or _GO_ON.match(text) or _VOICES.match(text))
 
 
 def _without_owner_lines(rows: list[list[dict]]) -> list[list[dict]]:

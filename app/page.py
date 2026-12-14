@@ -229,6 +229,31 @@ def labels_of(staves: list[dict], items: list[dict]) -> list[list[str]]:
     left end (or left of it), or just below it ("Alto" under the women's staff); it belongs to
     the nearest staff, and a name above counts as nearer than one below."""
     found: list[list[str]] = [[] for _ in staves]
+    for index, kind, _ in _names_at(staves, items):
+        found[index].append(kind)
+    return found
+
+
+_TENOR = re.compile(r"tenor|테너", re.I)
+_BASS = re.compile(r"bass|baritone|베이스", re.I)
+_MEN = re.compile(r"\bmen\b|남성", re.I)
+
+
+def lone_men(staves: list[dict], items: list[dict]) -> str | None:
+    """"tenor" when the only name printed at the men's staves is the tenor's, "bass" when it is
+    the bass's alone; None when both are named ("Tenor/Bass", "Men"), or neither. A page that
+    prints "Tenor" at its bass staff and no bass has three voices: the one line of that staff is
+    not sung by two."""
+    names = [text for _, kind, text in _names_at(staves, items) if kind == "lower"]
+    if any(_MEN.search(name) for name in names):
+        return None
+    tenor, bass = any(_TENOR.search(name) for name in names), any(_BASS.search(name) for name in names)
+    return "tenor" if tenor and not bass else "bass" if bass and not tenor else None
+
+
+def _names_at(staves: list[dict], items: list[dict]) -> list[tuple[int, str, str]]:
+    """(staff, kind, text) of every printed name that stands at a staff: see labels_of."""
+    found: list[tuple[int, str, str]] = []
     for item in items:
         kind = label_kind(item.get("text", ""))
         if kind is None:
@@ -251,7 +276,7 @@ def labels_of(staves: list[dict], items: list[dict]) -> list[list[str]]:
             if best_distance is None or distance < best_distance:
                 best, best_distance = index, distance
         if best is not None:
-            found[best].append(kind)
+            found.append((best, kind, item.get("text", "").strip()))
     return found
 
 

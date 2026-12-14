@@ -662,3 +662,23 @@ def test_a_small_word_alone_at_the_end_of_a_row_is_looked_for_again():
     added = found[len(items):]
     assert [item["text"] for item in added] == ["o!"]
     assert abs(added[0]["left"] - 1200) < 1 and abs(added[0]["y"] - 900) < 1
+
+
+def test_a_bass_staff_named_for_the_tenor_alone_is_sung_by_the_tenor_alone(tmp_path):
+    """Soprano and alto on the treble staff, "Tenor" at the bass staff and no bass: three voices.
+    Without a name, or with both named, the one line of the bass staff is both men's (as it was)."""
+    staves = [{"x0": 300, "x1": 1900, "top": 1000, "bottom": 1100}, {"x0": 300, "x1": 1900, "top": 1300, "bottom": 1400}]
+    at = lambda text, y: {"text": text, "left": 310, "right": 450, "top": y, "bottom": y + 40}  # noqa: E731
+    assert page.lone_men(staves, [at("Soprano", 940), at("Alto/Contralto", 1110), at("Tenor", 1410)]) == "tenor"
+    assert page.lone_men(staves, [at("Tenor/Bass", 1410)]) is None
+    assert page.lone_men(staves, [at("Tenor", 1250), at("Bass", 1410)]) is None
+    assert page.lone_men(staves, [at("Men", 1410)]) is None
+    assert page.lone_men(staves, [at("Soprano", 940)]) is None
+
+    women, men = [["G4:4 A4:4", "B4:8"]], [["E3:4 F#3:4", "G3:8"]]
+    xml = _xml([women, men], beats=(4, 4), clefs="GF")
+    hymn = {"kind": "hymn", "voices": "choir", "slots": 2, "systems": [{"melody": False}]}
+    notes = lambda song: {p["id"]: [n["name"] for n in p["notes"]] for p in song["parts"]}  # noqa: E731
+    assert notes(_song(tmp_path, xml, hymn=hymn))["B"] == ["E3", "F#3", "G3"]
+    named = notes(_song(tmp_path, xml, hymn={**hymn, "men": "tenor"}))
+    assert named["T"] == ["E3", "F#3", "G3"] and named["B"] == []

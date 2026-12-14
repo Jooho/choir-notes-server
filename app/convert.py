@@ -916,6 +916,13 @@ def _hymn_lines(staves: list, hymn: dict, musicxml: str) -> tuple[list[list[dict
             upper.append([dict(note) for note in upper[0]])
         if len(lower) == 1:
             lower.append([dict(note) for note in lower[0]])
+        # The page names one men's voice alone ("Tenor" at the bass staff, no bass) and that staff is
+        # one line all the way: three voices, and the other man is not given the same notes to sing.
+        same = [(n["measure"], n["onset"], n["midi"]) for n in lower[0]] == [(n["measure"], n["onset"], n["midi"]) for n in lower[1]]
+        if same and hymn.get("men") == "tenor":
+            lower[1] = []
+        elif same and hymn.get("men") == "bass":
+            lower[0] = []
         alone: set[int] = set()
         try:
             lines = staff_measures(musicxml)[0]

@@ -325,6 +325,7 @@ def _hymn(ordered, found, picture, cleaned: bool):
         else:
             boxes.append({"x0": staff.min_x, "x1": staff.max_x, "top": staff.min_y, "bottom": staff.max_y})
     labels = pages.labels_of(boxes, _words(_mapping.get("image", ""))) if to_input is not None else [[] for _ in ordered]
+    _named["men"] = pages.lone_men(boxes, _words(_mapping.get("image", ""))) if to_input is not None else None
     described = []
     for index, staff in enumerate(ordered):
         joins = found[index] if index < len(found) else []
@@ -599,7 +600,9 @@ def _read_hymn(debug, image, config, page_to_input_image):
             "dropped": [_box(staffs[index], page_to_input_image) for index in gone],
         })
     _page["report"] = {"kind": "hymn", "slots": slots, "voices": voices_kind,
-                       "descant": any(system["descant"] for system in report), "systems": report}
+                       "descant": any(system["descant"] for system in report), "systems": report,
+                       # The one men's voice the page names ("Tenor" and no bass), where it names just one.
+                       **({"men": _named["men"]} if _named.get("men") else {})}
     return [_clean_up_voice(voice) for voice in voices]
 
 
@@ -687,9 +690,36 @@ def _write(args, staffs, title):
             _page["piano_xml"] = _engine_write(args, _page["hands"], "")
         except Exception as error:
             engine.eprint("layout: the piano could not be written:", error)
-    return _engine_write(args, staffs, title)
+    written = _engine_write(args, staffs, title)
+    if not _page.get("hands"):  # the piano's measures are counted beside the choir's: left as they are
+        try:
+            _without_empty_start(written)
+        except Exception as error:
+            engine.eprint("layout: the first measure was left as it is:", error)
+    return written
 
 
+def _without_empty_start(score) -> bool:
+    """Takes away a first measure that holds nothing in any part. A line that begins with a repeat
+    sign right after the time signature is written by the engine as a measure of its own with only
+    the clef, key and time in it, and every measure after it came one too late. What that measure
+    says (clef, key, time) goes to the front of the measure after it. Returns whether it did."""
+    root = score.getroot() if hasattr(score, "getroot") else score
+    parts = [part.findall("measure") for part in root.iter("part")]
+    if not parts or any(len(measures) < 2 or measures[0].find("note") is not None
+                        or measures[0].find("forward") is not None for measures in parts):
+        return False
+    for part, measures in zip(root.iter("part"), parts):
+        first, second = measures[0], measures[1]
+        for place, child in enumerate(list(first)):
+            second.insert(place, child)
+        part.remove(first)
+        for number, measure in enumerate(measures[1:], start=1):
+            measure.set("number", str(number))
+    return True
+
+
+_named: dict = {}  # what the names printed at the staves say (kept apart from _page: that one being filled means a page was planned)
 _mapping: dict = {}  # the picture being read, and how the engine's coordinates go back to it
 
 
