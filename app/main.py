@@ -44,6 +44,9 @@ MAX_BODY_BYTES = MAX_UPLOAD_BYTES + 2 * 1024 * 1024
 CORS_ORIGINS = [o.strip() for o in os.environ.get(
     "CHOIR_CORS_ORIGINS", "http://localhost,https://localhost,capacitor://localhost").split(",") if o.strip()]
 READ_LYRICS = os.environ.get("CHOIR_LYRICS", "1") != "0"
+# Cut the photo to its page and wipe out what shows through from the other side before reading it
+# (see tidy.py). Off unless asked for.
+TIDY = os.environ.get("CHOIR_TIDY", "0") == "1"
 MAX_PIXELS = int(os.environ.get("CHOIR_MAX_MEGAPIXELS", "60")) * 1_000_000
 MAX_WAITING = int(os.environ.get("CHOIR_MAX_WAITING", "8"))
 # The app's access code is in every copy of the app, so it stops nobody who wants in.
@@ -239,6 +242,19 @@ def _check_picture(image: Path) -> None:
         raise HTTPException(415, "Send a JPG, PNG or WEBP photo.")
     if width * height > MAX_PIXELS:
         raise HTTPException(413, "The photo is too large.")
+
+
+def _tidied(image: Path) -> Path:
+    """The tidied picture of a photo (see tidy.py), or the photo itself when that fails: tidying
+    never fails a reading."""
+    try:
+        from .tidy import tidy
+        target = image.with_name("tidy.png")
+        if tidy(str(image), str(target)):
+            return target
+    except Exception as error:
+        log.warning("could not tidy the photo, reading it as it is: %s", error)
+    return image
 
 
 def _check_key(sent: str | None) -> None:
@@ -470,6 +486,8 @@ async def analyze(request: Request, photo: UploadFile = File(...), words: str | 
                 read_image = image  # the picture the engine really read: words and layout belong to it
                 # A page drawn from a PDF may come with its words as text: exact, where reading them
                 # off the picture is not. Such a page is upright already, and nothing is read from it.
+                if TIDY and not sent_words:  # words that came with a page belong to that very picture
+                    image = await loop.run_in_executor(None, _tidied, image)
                 given = given_words(sent_words, str(image)) if READ_LYRICS else None
                 if given:
                     words = given
