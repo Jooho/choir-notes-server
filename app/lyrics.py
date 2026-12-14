@@ -727,8 +727,9 @@ def _edges(measures: list[dict], text_left: float, text_right: float) -> tuple[b
 
 
 def _places(notes: list[dict], heads: list[dict], exact: bool, left: float, right: float,
-            measure_length: float, columns: dict[float, float] | None = None) -> list[tuple[float, dict]]:
+            measure_length: float, columns: dict[float, float] | None = None, held: bool = False) -> list[tuple[float, dict]]:
     """Where the notes of one measure that a syllable can start on stand: (x, note), in the order sung.
+    `held`: the notes that only hold on a tie count too (see _hang: a tie some verses do not sing).
 
     `heads` are the note heads the engine saw in that measure of the staff. A head is one note's
     place only where the page is exact (a choir page, or words that came as text): the same pitch
@@ -738,7 +739,7 @@ def _places(notes: list[dict], heads: list[dict], exact: bool, left: float, righ
 
     `columns` is given for a choir page (see _columns): where the notes of this singer stand in
     the measure, by their beats. A note then stands there."""
-    targets = _singable(notes) or notes
+    targets = notes if held else (_singable(notes) or notes)
     walk = notes if exact else targets
     spots = sorted(heads, key=lambda n: n["x"])
     top_voice = [s for s in spots if s["voice"] == min(v["voice"] for v in spots)]
@@ -871,11 +872,19 @@ def _hang(rows: list[list[dict]], lines: list[dict], measures: list[dict], melod
     trusted, edges = _edges(measures, text_left, text_right)
 
     places: dict[int, list[tuple[float, dict]]] = {}
+    with_held: dict[int, list[tuple[float, dict]]] = {}
     for position, measure in enumerate(measures):
         heads = [n for n in measure["notes"] if n["staff"] == 1] if trusted else []
-        places[measure["number"]] = _places(melody_by_measure.get(measure["number"], []), heads, exact,
+        notes_here = melody_by_measure.get(measure["number"], [])
+        places[measure["number"]] = _places(notes_here, heads, exact,
                                             edges[position], edges[position + 1], measure_length,
                                             (beside or {}).get("columns", {}).get(measure["number"]))
+        if not choir and len(_singable(notes_here)) < len(notes_here):
+            # A tie drawn with dashes is sung by some verses and not by others ("Sound__ the" over
+            # two tied notes, "Go out to" in another verse): a verse with a syllable too many for
+            # the notes that begin a sound has it on the note the tie holds.
+            with_held[measure["number"]] = _places(notes_here, heads, exact, edges[position], edges[position + 1],
+                                                   measure_length, held=True)
 
     taken: set[int] = set()
     order = 0
@@ -951,6 +960,10 @@ def _hang(rows: list[list[dict]], lines: list[dict], measures: list[dict], melod
             room_left, room_right = len(places.get(here) or []), len(places.get(there) or [])
             if not room_left or not room_right:
                 continue
+            # Notes that have this verse's words already (words printed once for every verse, hung
+            # before the verses: "near;" and then "see," at the barline) are no room for more.
+            room_left -= sum(1 for _, note in places[here] if str(verse) in note.get("lyrics", {}))
+            room_right -= sum(1 for _, note in places[there] if str(verse) in note.get("lyrics", {}))
             edge = edges[position + 1]
             if len(left) > room_left and len(right) < room_right and edge - left[-1]["x"] < spacing:
                 per_measure.setdefault(there, []).insert(0, left.pop())
@@ -960,6 +973,8 @@ def _hang(rows: list[list[dict]], lines: list[dict], measures: list[dict], melod
             targets = places.get(number)
             if not targets or not words:
                 continue
+            if len(words) > len(targets) and len(with_held.get(number, [])) > len(targets):
+                targets = with_held[number]
             # A quick note right after a longer one is the likeliest to be sung on the
             # syllable before it, so it is the first to go without a word.
             # (On a choir page the heads are exact, but a word is only where it was seen: a piece
