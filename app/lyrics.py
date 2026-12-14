@@ -557,7 +557,12 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
         lines = [line for line in between(best) if not _direction(line["text"])]
         if not lines:
             continue
-        rows = _without_owner_lines(_rows(lines, step))
+        shared, lines = _for_every_verse(lines, step)
+        rows = _without_owner_lines(_rows(lines, step)) if lines else []
+        if shared:
+            # Hung on its own, as the one line it is: beside the verses it would be taken for one of them.
+            verses_used = max(verses_used, _hang([shared], shared, system["measures"], melody_by_measure,
+                                                 reach_left, reach_right, measure_length, sure_words))
         if not rows:
             continue
         lines = [line for row in rows for line in row]
@@ -594,6 +599,28 @@ _GO_ON = re.compile(r"^\s*(?:D\.?\s*[CS]\.?(?:\s+al\s+\w+)?|to\s+(?:verses?|refr
 # The lines under the last line of music that say whose the song is.
 _OWNER = re.compile(r"[©℗]|\([cC]\)|\b(?:19|20)\d\d\b|\brights\s+reserved\b|\bcopyright\b|\bpublished\s+by\b|\bbased\s+on\b"
                     r"|^\s*(?:text|words|music|tune|lyrics)\s*(?:and\s+music\s*)?:|\bused\s+(?:by|with)\s+permission\b", re.I)
+
+
+# Words every verse sings, printed once beside the verses: "1-4. Hur-ry, the Lord is near;".
+_EVERY_VERSE = re.compile(r"^\s*[1-9]\s*[-–,&]\s*[1-9]\s*[.:)]")
+
+
+def _for_every_verse(lines: list[dict], step: float) -> tuple[list[dict], list[dict]]:
+    """The words printed once for several verses ("1-4. Hur-ry, the Lord is near;" before a brace,
+    and then a line for each verse), and the other lines. Such words stand half-way up the verses,
+    level with one of them, and reach as far as the verses' own lines begin. Their figures are
+    taken away (blanked, so every letter keeps its place)."""
+    first = next((line for line in lines if _EVERY_VERSE.match(line["text"])), None)
+    if first is None:
+        return [], lines
+    prefix = _EVERY_VERSE.match(first["text"]).end()
+    plain = {**first, "text": " " * prefix + first["text"][prefix:]}
+    level = lambda line: abs(line["y"] - first["y"]) < step
+    limit = min((line["left"] for line in lines if not level(line) and line["left"] > first["right"]), default=float("inf"))
+    shared = [plain] + [line for line in lines if line is not first and level(line)
+                        and line["left"] >= first["right"] - step and line["right"] <= limit]
+    taken = {id(line) for line in shared} | {id(first)}
+    return shared, [line for line in lines if id(line) not in taken]
 
 
 def _direction(text: str) -> bool:
@@ -663,6 +690,18 @@ def _real_verses(melody: list[dict], verses_used: int) -> int:
         for verse in note.get("lyrics", {}):
             count[verse] = count.get(verse, 0) + 1
     real = {verse for verse, found in count.items() if found >= 4 or found >= 0.3 * len(melody)}
+    # A short line beside a real one is a verse too: the last measure of a song on the next page
+    # ("1. save us all." over three notes, four verses of it) has as few syllables in every verse.
+    # It is believed when, in the measures it has words in, a real verse has no more than it has.
+    # And only a verse next in number to those believed: "7" beside verse 1 is a finger number.
+    if real:
+        for verse, found in sorted(count.items(), key=lambda item: int(item[0])):
+            if verse in real or found < 2 or int(verse) > max(int(other) for other in real) + 1:
+                continue
+            where = {note.get("measure") for note in melody if verse in note.get("lyrics", {})}
+            beside = [sum(1 for note in melody if note.get("measure") in where and other in note.get("lyrics", {})) for other in real]
+            if any(2 <= there <= found for there in beside):
+                real = real | {verse}
     if len(real) < len(count):
         for note in melody:
             if "lyrics" in note:
