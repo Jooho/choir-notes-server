@@ -509,6 +509,7 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
 
     verses_used = 0
     deepest = 0.0
+    waiting: list[tuple] = []
     for index, system in enumerate(systems):
         if system["bottom"] is not None:
             gap = system["bottom"] - system["top"]
@@ -577,7 +578,13 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
                 continue
             lines = [line for row in rows for line in row]
 
-        verses_used = max(verses_used, _hang(rows, lines, system["measures"], melody_by_measure,
+        waiting.append((rows, system["measures"], reach_left, reach_right))
+    # A book in two languages prints the verses twice, "1. 2. 3." and under them "1. 2. 3." again in
+    # the other language: the first is the language of the book, and the only one sung here.
+    languages = max((_languages(rows) for rows, *_ in waiting), default=1)
+    for rows, measures, reach_left, reach_right in waiting:
+        rows = _first_language(rows, languages)
+        verses_used = max(verses_used, _hang(rows, [line for row in rows for line in row], measures, melody_by_measure,
                                              reach_left, reach_right, measure_length, sure_words))
     verses_used = _real_verses(melody, verses_used)
     if verses_used >= 2:
@@ -590,6 +597,43 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
     return song
 
 
+def _figures(rows: list[list[dict]]) -> list[int | None]:
+    """The verse number each row of words begins with (None: it begins with a word)."""
+    found = []
+    for row in rows:
+        first = min(row, key=lambda line: line["left"])
+        tokens = _tokens(first["text"], first["left"], first["right"], first.get("places"), first.get("height"))
+        numbered = _VERSE_NUMBER.match(tokens[0]["text"]) if tokens else None
+        found.append(int(numbered.group(1)) if numbered else None)
+    return found
+
+
+def _languages(rows: list[list[dict]]) -> int:
+    """In how many languages the verses under one line of music are printed: 2 when the figures
+    run "1 2 3" and then "1 2 3" again. Every figure that was read must fit, both halves must
+    have one, and the halves are as long as each other: a "4" read as "1" is not a second language."""
+    figures = _figures(rows)
+    for languages in (2, 3):
+        each, rest = divmod(len(rows), languages)
+        if rest or not each:
+            continue
+        fits = all(figure is None or figure == position % each + 1 for position, figure in enumerate(figures))
+        if fits and all(any(f is not None for f in figures[k * each:(k + 1) * each]) for k in range(languages)):
+            return languages
+    return 1
+
+
+def _first_language(rows: list[list[dict]], languages: int) -> list[list[dict]]:
+    """The rows of the first language, on a page whose verses stand in `languages` of them. Words
+    without figures (a refrain: one row in each language) are divided the same way."""
+    if languages < 2 or len(rows) % languages:
+        return rows
+    figures = _figures(rows)
+    if any(figure is not None for figure in figures) and _languages(rows) != languages:
+        return rows  # numbered in its own way: left as it is
+    return rows[:len(rows) // languages]
+
+
 # The heading of a verse or refrain and who sings it: "Verse 3: Cantor/Choir", "Refrain:", "Cantor/All".
 _SECTION = re.compile(r"^\s*(?:verses?|refrain|chorus|antiphon|response|descant)\s*\d*(?:\s*[-–,&]\s*\d+)*\s*[:.]", re.I)
 _SINGERS = re.compile(r"^\s*(?:cantor|choir|all|assembly|congregation|leader|soloist|men|women)"
@@ -598,7 +642,7 @@ _SINGERS = re.compile(r"^\s*(?:cantor|choir|all|assembly|congregation|leader|sol
 _VOICE_NAME = r"(?:sopran[oi]?|mezzo|alt[oi]?|contralt[oi]?|tenor(?:e|es)?|bar[ií]tono?|baritone|bass(?:es)?|bajo|bassi?)"
 _VOICES = re.compile(rf"^\s*{_VOICE_NAME}(?:\s*[/&,]\s*{_VOICE_NAME})*\s*[:.]?\s*$", re.I)
 # Where to go on: "D.C.", "D.S. al Coda", "D.C. al fine", "to Verses", "Fine".
-_GO_ON = re.compile(r"^\s*(?:D\.?\s*[CS]\.?(?:\s+al\s+\w+)?|to\s+(?:verses?|refrain|coda)|fine)\s*[.:]?\s*$", re.I)
+_GO_ON = re.compile(r"^\s*(?:D\.?\s*[CS]\.?(?:\s*/?\s*al\b\W*\w*\W*)?|to\s+(?:verses?|refrain|coda)|fine)\s*[.:]?\s*$", re.I)
 # The lines under the last line of music that say whose the song is.
 _OWNER = re.compile(r"[©℗]|\([cC]\)|\b(?:19|20)\d\d\b|\brights\s+reserved\b|\bcopyright\b|\bpublished\s+by\b|\bbased\s+on\b"
                     r"|^\s*(?:text|words|music|tune|lyrics)\s*(?:and\s+music\s*)?:|\bused\s+(?:by|with)\s+permission\b", re.I)
