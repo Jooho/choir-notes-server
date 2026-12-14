@@ -63,3 +63,26 @@ def test_a_real_system_of_four_is_left_alone():
     page = plan(2, 4)
     clefs = ["clef_G2", "clef_F4", "clef_G2", "clef_G2", "clef_G2", "clef_F4"]
     assert reader._split_stacked(page, readings_for(page, clefs))[0] is page
+
+
+def two_staves():
+    """A white picture with two staves' worth of space; the upper ends at y 100, the lower begins at y 200."""
+    import numpy as np
+    picture = np.full((300, 600), 255, np.uint8)
+    grid = lambda top: [SimpleNamespace(x=x, y=[top + 10 * k for k in range(5)]) for x in (50, 550)]
+    staff = lambda top: SimpleNamespace(average_unit_size=10.0, grid=grid(top))
+    return picture, staff(60), staff(200)
+
+
+def test_a_join_the_engine_believed_in_is_dropped_where_nothing_is_drawn():
+    picture, upper, lower = two_staves()
+    picture[105:125, 52:58] = 0          # the tail of a clef under the upper staff
+    picture[150:170, 40:90] = 60         # a word between the staves
+    assert not reader._drawn_between(picture, upper, lower, 55.0)
+
+
+def test_a_thin_faint_line_between_two_staves_is_a_join():
+    picture, upper, lower = two_staves()
+    picture[100:200, 52:54] = 215        # thin and only a little darker than the paper
+    assert reader._drawn_between(picture, upper, lower, 60.0)
+    assert reader._drawn_between(None, upper, lower, 60.0)   # no picture: the engine is believed

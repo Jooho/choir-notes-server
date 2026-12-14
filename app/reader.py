@@ -97,6 +97,35 @@ def _lines_across(picture, upper, lower) -> list[float]:
     return [round(float(((a + b) / 2 - start) / span), 3) for a, b in places]
 
 
+def _drawn_between(picture, upper, lower, x: float) -> bool:
+    """Is anything drawn at `x` most of the way down from one staff to the next? A line, a brace or
+    a bracket that joins two staves is; where the engine only believed it saw one (a system's line
+    that ends at the upper staff, taken to run on to a lone staff below) the paper there is empty.
+    True when the picture cannot tell."""
+    if picture is None:
+        return True
+    grey = picture if picture.ndim == 2 else cv2.cvtColor(picture, cv2.COLOR_BGR2GRAY)
+    height, width = grey.shape[:2]
+    unit = float(upper.average_unit_size)
+    reach = max(2, int(round(1.5 * unit)))  # a brace bulges; a line may lean
+    left, right = max(0, int(x) - reach), min(width, int(x) + reach + 1)
+    top = int(round(float(np.interp(x, [p.x for p in upper.grid], [max(p.y) for p in upper.grid])))) + 1
+    bottom = int(round(float(np.interp(x, [p.x for p in lower.grid], [min(p.y) for p in lower.grid]))))
+    top, bottom = max(top, 0), min(bottom, height)
+    if right - left < 2 or bottom - top < unit:
+        return True
+    # A thin line on a small photo is only a little darker than the paper, and it may lean: the
+    # darkest narrow run of columns counts. A clef's tail or a word under the staff fills a small
+    # part of the way down, never most of it.
+    paper = float(np.percentile(grey, 80))
+    ink = grey[top:bottom, left:right] < paper * 0.9
+    narrow = max(2, int(round(0.6 * unit)))
+    drawn = max(float(ink[:, start:start + narrow].any(axis=1).mean()) for start in range(0, max(1, ink.shape[1] - narrow + 1)))
+    if os.environ.get("CHOIR_SHOW_JOINS"):
+        engine.eprint("layout: drawn between", round(x), round(drawn, 2))
+    return drawn >= 0.5
+
+
 def _joins(staffs, brace_dot, picture=None) -> list[list[float]]:
     """For each pair of neighbouring staves: where along the staff they are joined (0 left, 1 right)."""
     marks = [joins_of._trim_symbol_to_core_span(mark) for mark in brace_dot]
@@ -106,7 +135,8 @@ def _joins(staffs, brace_dot, picture=None) -> list[list[float]]:
         start = min(upper.min_x, lower.min_x)
         width = max(max(upper.max_x, lower.max_x) - start, 1.0)
         found = joins_of._get_connections_between_staffs(upper, lower, tall)
-        places = [round(float((mark.center[0] - start) / width), 3) for mark in found]
+        places = [round(float((mark.center[0] - start) / width), 3) for mark in found
+                  if _drawn_between(picture, upper, lower, float(mark.center[0]))]
         for place in _lines_across(picture, upper, lower):
             if all(abs(place - other) > 0.02 for other in places):
                 places.append(place)
@@ -196,7 +226,7 @@ def _card(staff, grey, page_paper: float | None = None) -> dict:
 
 
 def _note_cards(cards, verdict, grey) -> None:
-    """For saving cases: the cards of this page
+    """For the owner's collection of cases (server/tools/add_staff_case.py): the cards of this page
     are written to the file CHOIR_STAFF_CARDS names, and with CHOIR_STAFF_CARDS_ONLY=1 the reading
     stops there. Numbers only; nothing of the picture."""
     target = os.environ.get("CHOIR_STAFF_CARDS")
