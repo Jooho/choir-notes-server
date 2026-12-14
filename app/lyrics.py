@@ -552,10 +552,15 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
             return sum(min(b - a, step) for a, b in zip(heights, heights[1:])) + 200 * abs(slope - page_slope)
 
         best = min((page_slope + 0.005 * k for k in range(-12, 13)), key=scatter)
-        lines = between(best)
+        # What stands over the next line of music is found here too: how to sing it ("dim.", "mf",
+        # "D.C. al fine") and who sings it ("Verse 3: Cantor/Choir"). None of it is sung.
+        lines = [line for line in between(best) if not _direction(line["text"])]
         if not lines:
             continue
-        rows = _rows(lines, step)
+        rows = _without_owner_lines(_rows(lines, step))
+        if not rows:
+            continue
+        lines = [line for row in rows for line in row]
         # Words belong right under their staff. How far down they go is learned from the
         # lines above; under the last line anything deeper is not part of the song.
         depths = [row[0]["y"] - system["top"] for row in rows]
@@ -572,9 +577,40 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
     verses_used = _real_verses(melody, verses_used)
     if verses_used >= 2:
         _lone_line_first(melody)
+        # Verses that each have their own music ("1. Let all the earth ..." over one line, "2. Know
+        # that ..." over the next) are all verse 1 now: the song is then sung through once.
+        verses_used = max((int(verse) for note in melody for verse in note.get("lyrics", {})), default=0)
     if verses_used:
         song["verses"] = verses_used
     return song
+
+
+# The heading of a verse or refrain and who sings it: "Verse 3: Cantor/Choir", "Refrain:", "Cantor/All".
+_SECTION = re.compile(r"^\s*(?:verses?|refrain|chorus|antiphon|response|descant)\s*\d*(?:\s*[-–,&]\s*\d+)*\s*[:.]", re.I)
+_SINGERS = re.compile(r"^\s*(?:cantor|choir|all|assembly|congregation|leader|soloist|men|women)"
+                      r"(?:\s*[/&]\s*(?:cantor|choir|all|assembly|congregation|leader|soloist|men|women))+\s*[:.]?\s*$", re.I)
+# Where to go on: "D.C.", "D.S. al Coda", "D.C. al fine", "to Verses", "Fine".
+_GO_ON = re.compile(r"^\s*(?:D\.?\s*[CS]\.?(?:\s+al\s+\w+)?|to\s+(?:verses?|refrain|coda)|fine)\s*[.:]?\s*$", re.I)
+# The lines under the last line of music that say whose the song is.
+_OWNER = re.compile(r"[©℗]|\([cC]\)|\b(?:19|20)\d\d\b|\brights\s+reserved\b|\bcopyright\b|\bpublished\s+by\b|\bbased\s+on\b"
+                    r"|^\s*(?:text|words|music|tune|lyrics)\s*(?:and\s+music\s*)?:|\bused\s+(?:by|with)\s+permission\b", re.I)
+
+
+def _direction(text: str) -> bool:
+    """Is this read line a direction of the page (how loud, who sings, where to go on) and no words to sing?"""
+    if any(_hangul(ch) for ch in text):
+        return False
+    return bool(_marking(text) or _SECTION.match(text) or _SINGERS.match(text) or _GO_ON.match(text))
+
+
+def _without_owner_lines(rows: list[list[dict]]) -> list[list[dict]]:
+    """The rows of words down to the first one that says whose the song is ("Text: Based on Psalm
+    100 ... © 1996", "Published by ... All rights reserved."): that row and everything under it is
+    the small print at the foot of the song, not a verse."""
+    for index, row in enumerate(rows):
+        if any(_OWNER.search(line["text"]) for line in row):
+            return rows[:index]
+    return rows
 
 
 def _lone_line_first(melody: list[dict]) -> None:
@@ -587,12 +623,13 @@ def _lone_line_first(melody: list[dict]) -> None:
         by_measure.setdefault(note["measure"], []).append(note)
     for notes in by_measure.values():
         verses = {verse for note in notes for verse, text in note.get("lyrics", {}).items() if text}
-        if len(verses) != 1 or verses == {"1"}:
+        # One line all the same when no note has words of two verses: a line on a curved page read
+        # as two rows ("thanks," a little lower than "the courts of the Lord").
+        if verses == {"1"} or not verses or any(len(note.get("lyrics", {})) > 1 for note in notes):
             continue
-        (verse,) = verses
         for note in notes:
-            if verse in note.get("lyrics", {}):
-                note["lyrics"]["1"] = note["lyrics"].pop(verse)
+            if note.get("lyrics"):
+                note["lyrics"] = {"1": next(iter(note["lyrics"].values()))}
 
 
 def _rows(lines: list[dict], step: float) -> list[list[dict]]:
