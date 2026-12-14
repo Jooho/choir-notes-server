@@ -1061,7 +1061,33 @@ def musicxml_to_song(path: str, layout: dict | None = None, seen: dict | None = 
             song["layout"] = "piano"
     except Exception:  # a doubt is never worth losing the page for: it stays a hymn
         pass
-    return without_empty_notes(song, beats_per_measure)
+    song = without_empty_notes(song, beats_per_measure)
+    return song if song.get("layout") == "piano" else without_empty_end(song)
+
+
+def without_empty_end(song: dict) -> dict:
+    """The page without the measures at its end in which no part sings a note. They come from a
+    staff that is not there (the back of the page showing through, a shadow) read as a line of music
+    of its own, and they carry what was misread on it (a key signature of one sharp on a page in F).
+    A measure of rests between notes stays: it is part of the song. Not for a choir page with
+    piano, whose choir may rest at the end while the piano plays on (see _choir_song)."""
+    measures = song.get("measures") or []
+    sung = {note["measure"] for part in song.get("parts", []) for note in part["notes"]}
+    if not measures or not sung:
+        return song
+    last = max(sung)
+    # A line of music that is not there: two measures or more, after a page whose measures are
+    # nearly all sung, and fewer than those. A measure or two of rests at the end stays.
+    run = sum(1 for measure in measures if measure["number"] > last)
+    before = [measure for measure in measures if measure["number"] <= last]
+    sung_before = sum(1 for measure in before if measure["number"] in sung)
+    if run < 2 or run >= sung_before or sung_before < 0.75 * len(before):
+        return song
+    song["measures"] = [measure for measure in measures if measure["number"] <= last]
+    for field in ("problems", "doubts"):
+        if isinstance(song.get(field), list):
+            song[field] = [entry for entry in song[field] if not isinstance(entry, dict) or entry.get("measure", 0) <= last]
+    return song
 
 
 def without_empty_notes(song: dict, beats_per_measure: float) -> dict:

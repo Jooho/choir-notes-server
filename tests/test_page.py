@@ -564,3 +564,39 @@ def test_the_words_between_the_choirs_staves_are_the_sopranos_and_the_altos(tmp_
     # Read as before (the two parts taken for one staff), the words above the middle of the system were lost.
     before = add_lyrics(_song(tmp_path, text, hymn=hymn), text, words)
     assert not any(n.get("lyrics") for n in before["parts"][0]["notes"])
+
+
+# ---------------------------------------------------------------- what a staff that is not there leaves behind
+
+def _note(measure, lyrics=None):
+    note = {"measure": measure, "beat": 1.0, "onset": 4.0 * (measure - 1), "duration": 4.0, "midi": 65}
+    if lyrics:
+        note["lyrics"] = lyrics
+    return note
+
+
+def test_measures_at_the_end_with_no_note_are_left_out_with_their_key():
+    from app.convert import without_empty_end
+    measures = [{"number": n, "start": 4.0 * (n - 1), "length": 4.0} for n in range(1, 13)]
+    measures[9]["key"] = {"sharps": 1}  # misread on a staff that was not there
+    song = {"measures": measures, "parts": [{"id": "S", "notes": [_note(n) for n in range(1, 10)]}],
+            "problems": [{"measure": 12, "expected": 4, "actual": 2}]}
+    song = without_empty_end(song)
+    assert [m["number"] for m in song["measures"]] == list(range(1, 10))
+    assert not any(m.get("key") for m in song["measures"]) and song["problems"] == []
+
+
+def test_a_measure_of_rests_between_notes_stays():
+    from app.convert import without_empty_end
+    measures = [{"number": n, "start": 4.0 * (n - 1), "length": 4.0} for n in range(1, 5)]
+    song = {"measures": measures, "parts": [{"id": "S", "notes": [_note(1), _note(2), _note(4)]}]}
+    assert len(without_empty_end(song)["measures"]) == 4
+
+
+def test_words_printed_once_after_the_verses_are_verse_one():
+    from app.lyrics import _lone_line_first
+    melody = [_note(1, {"1": "An-", "2": "Shep-", "3": "Come", "4": "See"}), _note(2, {"1": "gels", "2": "herds"}),
+              _note(3, {"2": "Glo"}), _note(4)]
+    _lone_line_first(melody)
+    assert melody[2]["lyrics"] == {"1": "Glo"}
+    assert melody[1]["lyrics"] == {"1": "gels", "2": "herds"}

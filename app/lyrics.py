@@ -570,9 +570,29 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
         verses_used = max(verses_used, _hang(rows, lines, system["measures"], melody_by_measure,
                                              reach_left, reach_right, measure_length, sure_words))
     verses_used = _real_verses(melody, verses_used)
+    if verses_used >= 2:
+        _lone_line_first(melody)
     if verses_used:
         song["verses"] = verses_used
     return song
+
+
+def _lone_line_first(melody: list[dict]) -> None:
+    """A measure with one line of words where the verses have several (a refrain after the verses:
+    "Glo-" printed once, level with the second verse) has them as verse 1, whatever row they stood
+    in: words printed once are sung by every verse, and the app sings verse 1's words in a measure
+    no other verse has words in. Changes the notes."""
+    by_measure: dict[int, list[dict]] = {}
+    for note in melody:
+        by_measure.setdefault(note["measure"], []).append(note)
+    for notes in by_measure.values():
+        verses = {verse for note in notes for verse, text in note.get("lyrics", {}).items() if text}
+        if len(verses) != 1 or verses == {"1"}:
+            continue
+        (verse,) = verses
+        for note in notes:
+            if verse in note.get("lyrics", {}):
+                note["lyrics"]["1"] = note["lyrics"].pop(verse)
 
 
 def _rows(lines: list[dict], step: float) -> list[list[dict]]:

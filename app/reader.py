@@ -41,6 +41,7 @@ from homr.transformer.vocabulary import EncodedSymbol
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from layout import slots_of, systems_of  # noqa: E402
 import page as pages  # noqa: E402
+import staffjudge  # noqa: E402
 
 # The piano under the choir is read too, unless this is set to 0 (a switch for safety:
 # reading it takes about as long again as reading the sung staves).
@@ -160,19 +161,73 @@ def _page_columns(grey) -> tuple[float, float]:
     return left / scale, right / scale
 
 
+def _card(staff, grey, page_paper: float | None = None) -> dict:
+    """What staffjudge.py decides on for one staff: plain numbers (see CARD_FIELDS there)."""
+    height, width = grey.shape[:2]
+    size = max(float(staff.max_y - staff.min_y), 1.0)
+    # The paper around this staff, not over the whole photo: a page lit unevenly (its lower half in
+    # shadow) has faint real staves there, and the back of the page shows through in its light.
+    top, bottom = int(max(0, staff.min_y - 2 * size)), int(min(height, staff.max_y + 2 * size))
+    left, right = int(max(0, staff.min_x)), int(min(width, staff.max_x + 1))
+    around = grey[top:bottom, left:right]
+    paper = float(np.percentile(around, 90)) if around.size else float(np.percentile(grey, 90))
+    unit = float(staff.average_unit_size)
+    bars = 0
+    try:
+        columns = np.arange(left, right)
+        tops = np.interp(columns, [p.x for p in staff.grid], [min(p.y) for p in staff.grid]) - top
+        bottoms = np.interp(columns, [p.x for p in staff.grid], [max(p.y) for p in staff.grid]) - top
+        ink = grey[top:bottom] < paper * 0.75
+        bars = len(pages.barlines(ink, tops, bottoms, columns, unit))
+    except Exception:  # a staff whose barlines cannot be looked for has none
+        bars = 0
+    try:
+        notes = len(staff.get_notes())
+    except Exception:
+        notes = 0
+    darkness = _ink(staff, grey, paper)
+    # Against the paper of the whole photo, as the staves were judged before 1.1.14: kept on the card
+    # to compare with, not used by the judge.
+    overall = _ink(staff, grey, page_paper) if page_paper else None
+    return {"x0": round(float(staff.min_x), 1), "x1": round(float(staff.max_x), 1), "top": round(float(staff.min_y), 1),
+            "bottom": round(float(staff.max_y), 1), "unit": round(unit, 2),
+            "ink": None if darkness is None else round(darkness, 3), "bars": bars, "notes": notes,
+            "ink_page": None if overall is None else round(overall, 3)}
+
+
+def _note_cards(cards, verdict, grey) -> None:
+    """For saving cases: the cards of this page
+    are written to the file CHOIR_STAFF_CARDS names, and with CHOIR_STAFF_CARDS_ONLY=1 the reading
+    stops there. Numbers only; nothing of the picture."""
+    target = os.environ.get("CHOIR_STAFF_CARDS")
+    if not target:
+        return
+    with open(target, "w", encoding="utf-8") as out:
+        json.dump({"page": {"width": int(grey.shape[1]), "height": int(grey.shape[0])}, "cards": cards,
+                   "verdict": [{"keep": keep, "why": why} for keep, why in verdict]}, out)
+    if os.environ.get("CHOIR_STAFF_CARDS_ONLY") == "1":
+        raise SystemExit(0)
+
+
 def _clean(ordered, picture):
-    """The staves of the page itself (see page.py): without the back of the page showing through,
-    without slices of the neighbouring page, and cut back where the engine ran a staff on into it."""
+    """The staves of the page itself (see page.py and staffjudge.py): without the back of the page
+    showing through, a shadow or a scrap taken for a staff, slices of the neighbouring page, and cut
+    back where the engine ran a staff on into it."""
     grey = _gray(picture)
-    if grey is None or len(ordered) < 2:
+    if grey is None or not ordered:
         return ordered, False
-    paper = float(np.percentile(grey, 90))
-    ghost = pages.ghosts([_ink(staff, grey, paper) for staff in ordered])
-    kept = [staff for staff, faint in zip(ordered, ghost) if not faint]
+    page_paper = float(np.percentile(grey, 90))
+    cards = [_card(staff, grey, page_paper) for staff in ordered]
+    page_size = {"width": int(grey.shape[1]), "height": int(grey.shape[0])}
+    verdict = staffjudge.judge(cards, page_size)
+    _note_cards(cards, verdict, grey)
+    if len(ordered) < 2:
+        return ordered, False
+    kept = [staff for staff, (keep, _) in zip(ordered, verdict) if keep]
+    dropped = [why for keep, why in verdict if not keep]
     boxes = [{"x0": float(staff.min_x), "x1": float(staff.max_x), "y": (staff.min_y + staff.max_y) / 2} for staff in kept]
     column = pages.main_column(boxes)
     width = grey.shape[1]
-    kept = [staff for staff, box in zip(kept, boxes) if not pages.off_page(box, column, width)]
     # A staff the engine ran on over the edge of the page into the neighbouring one is cut back at the
     # page's edge (the paper turns darker there). A staff that merely is longer than the others, on a
     # page whose paper goes on, is left as it is.
@@ -199,7 +254,7 @@ def _clean(ordered, picture):
         engine.eprint("layout: staves kept", [(round(s.min_x), round(s.max_x), round(s.min_y)) for s in kept],
                       "of", [(round(s.min_x), round(s.max_x), round(s.min_y)) for s in ordered])
     if changed:
-        engine.eprint("layout: kept", len(kept), "of", len(ordered), "staves (ghosts:", sum(ghost), ")")
+        engine.eprint("layout: kept", len(kept), "of", len(ordered), "staves (dropped:", ", ".join(dropped) or "none", ")")
     return kept, changed
 
 
