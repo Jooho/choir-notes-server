@@ -1066,27 +1066,57 @@ def musicxml_to_song(path: str, layout: dict | None = None, seen: dict | None = 
 
 
 def without_empty_end(song: dict) -> dict:
-    """The page without the measures at its end in which no part sings a note. They come from a
-    staff that is not there (the back of the page showing through, a shadow) read as a line of music
-    of its own, and they carry what was misread on it (a key signature of one sharp on a page in F).
-    A measure of rests between notes stays: it is part of the song. Not for a choir page with
-    piano, whose choir may rest at the end while the piano plays on (see _choir_song)."""
+    """The page without what a staff that is not there (the back of the page showing through, a
+    shadow) left at its end when it was read as a line of music of its own, with the key or time
+    misread on it. After the page's last sung measure:
+      - measures in which no part sings a note: two or more, or even one that carries a key or time
+        signature (a measure or two of rests at the end of a page without one stays);
+      - or, after a full last measure, a run of two or more that begins with a key or time signature
+        and whose measures are each empty or a sliver (a quarter of a measure or less, a stray note
+        or two in it: what the engine makes of a staff with nothing on it).
+    Only on a page whose measures are nearly all sung, and the run is shorter than the sung part.
+    Not for a choir page with piano, whose choir may rest at the end while the piano plays on."""
     measures = song.get("measures") or []
-    sung = {note["measure"] for part in song.get("parts", []) for note in part["notes"]}
-    if not measures or not sung:
+    notes_in: dict[int, int] = {}
+    for part in song.get("parts", []):
+        for note in part["notes"]:
+            notes_in[note["measure"]] = notes_in.get(note["measure"], 0) + 1
+    if not measures or not notes_in:
         return song
-    last = max(sung)
-    # A line of music that is not there: two measures or more, after a page whose measures are
-    # nearly all sung, and fewer than those. A measure or two of rests at the end stays.
-    run = sum(1 for measure in measures if measure["number"] > last)
-    before = [measure for measure in measures if measure["number"] <= last]
-    sung_before = sum(1 for measure in before if measure["number"] in sung)
-    if run < 2 or run >= sung_before or sung_before < 0.75 * len(before):
+    time = song.get("time") or {}
+    full = (time.get("beats") or 4) * 4 / (time.get("beatType") or 4)
+    changes = lambda measure: bool(measure.get("key") or measure.get("time"))  # noqa: E731
+
+    def cut(at: int) -> dict:  # keep measures[:at]
+        last = measures[at - 1]["number"]
+        song["measures"] = measures[:at]
+        for part in song.get("parts", []):
+            part["notes"] = [note for note in part["notes"] if note["measure"] <= last]
+        for field in ("problems", "doubts"):
+            if isinstance(song.get(field), list):
+                song[field] = [entry for entry in song[field] if not isinstance(entry, dict) or entry.get("measure", 0) <= last]
         return song
-    song["measures"] = [measure for measure in measures if measure["number"] <= last]
-    for field in ("problems", "doubts"):
-        if isinstance(song.get(field), list):
-            song[field] = [entry for entry in song[field] if not isinstance(entry, dict) or entry.get("measure", 0) <= last]
+
+    def mostly_sung(at: int, run: int) -> bool:
+        before = measures[:at]
+        sung = sum(1 for measure in before if measure["number"] in notes_in)
+        return before and run < sung and sung >= 0.75 * len(before)
+
+    # Empty measures at the end.
+    at = len(measures)
+    while at > 0 and measures[at - 1]["number"] not in notes_in:
+        at -= 1
+    run = len(measures) - at
+    if run and at and mostly_sung(at, run) and (run >= 2 or any(changes(m) for m in measures[at:])):
+        return cut(at)
+    # Slivers after a full last measure, beginning with a signature.
+    at = len(measures)
+    while at > 0 and (measures[at - 1]["number"] not in notes_in or measures[at - 1]["length"] <= full / 4 + 1e-6):
+        at -= 1
+    run = len(measures) - at
+    if (run >= 2 and at and changes(measures[at]) and abs(measures[at - 1]["length"] - full) < 1e-6
+            and measures[at - 1]["number"] in notes_in and mostly_sung(at, run)):
+        return cut(at)
     return song
 
 

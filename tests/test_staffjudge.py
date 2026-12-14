@@ -50,6 +50,23 @@ def test_one_staff_alone_is_kept():
 
 
 def test_every_limit_is_in_one_table():
-    assert set(staffjudge.LIMITS) == {"faint_ink", "faint_share", "stub_width", "stub_bars", "stub_notes", "off_inside", "edge_width"}
+    assert set(staffjudge.LIMITS) == {"faint_ink", "faint_share", "soft_ink", "soft_share", "soft_notes", "stub_width", "stub_bars", "stub_notes", "off_inside", "edge_width"}
     loose = staffjudge.kept([staff(500), staff(800, ink=0.94, bars=0)], PAGE, {"faint_ink": 0.99})
     assert loose == [True, True]
+
+
+def test_a_page_with_many_ghosts_still_knows_its_usual_staff():
+    # Four real staves, three from the back below them: the usual contrast is the real staves'.
+    cards = [staff(800, ink=0.6), staff(1150, ink=0.61), staff(1450, ink=0.57), staff(1730, ink=0.51),
+             staff(2260, ink=0.93, bars=0, notes=3), staff(2510, ink=0.93, bars=0, notes=5), staff(2930, ink=0.93, bars=0, notes=3)]
+    assert staffjudge.kept(cards, PAGE) == [True] * 4 + [False] * 3
+
+
+def test_somewhat_faint_with_no_barline_and_few_notes_is_no_staff():
+    cards = [staff(500, ink=0.7), staff(800, ink=0.7), staff(1100, ink=0.88, bars=0, notes=4)]
+    assert staffjudge.judge(cards, PAGE)[2] == (False, "faint, no barlines")
+
+
+def test_a_light_staff_with_barlines_is_kept():
+    cards = [staff(500, ink=0.6), staff(800, ink=0.84, bars=4, notes=8), staff(1100, ink=0.81, bars=9, notes=16)]
+    assert staffjudge.kept(cards, PAGE) == [True] * 3

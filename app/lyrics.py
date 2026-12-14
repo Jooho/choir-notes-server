@@ -1746,9 +1746,91 @@ def read_text(image_path: str) -> list[dict]:
                 _last_look.update(mark=_file_mark(image_path), items=again, taken=taken)
             except Exception:
                 pass
-        return _other_size(reader, picture, first)
+        return _row_ends(reader, picture, _other_size(reader, picture, first))
     except Exception:
         return []
+
+
+# Strips read together on one sheet: one look costs about as much as a look at a few (a second
+# for a page), and more sheets of fewer strips found nothing more on the test pages.
+STRIPS_PER_SHEET = 40
+SURE_ROW_END = 0.95
+
+
+def _row_ends(reader, picture, items: list[dict]) -> list[dict]:
+    """A second look at the end of each row of words that stops well short of the others: the
+    reader overlooks a small word standing alone after a gap ("De - o!", the "o!" far to the right
+    under the last note). The strip from each such row's last word to where the other rows end is
+    cut out with a margin around it; the strips, stacked into one picture, are read in one go, and
+    what is found right of a row's last word is added to it."""
+    import cv2
+    import numpy as np
+    try:
+        words = [item for item in items if item["score"] >= MIN_SCORE and any(ch.isalpha() for ch in item["text"])]
+        if len(words) < 3:
+            return items
+        usual = median(item["height"] for item in words)
+        words = [item for item in words if 0.6 * usual <= item["height"] <= 1.6 * usual]
+        if not words:
+            return items
+        rows: list[list[dict]] = []
+        for item in sorted(words, key=lambda item: item["y"]):
+            if rows and abs(item["y"] - median(other["y"] for other in rows[-1])) < 0.5 * usual:
+                rows[-1].append(item)
+            else:
+                rows.append([item])
+        reach = max(item["right"] for item in words)
+        height, width = picture.shape[:2]
+        pad = 60
+        strips, places = [], []  # places: (row's last word, x0, y0, where the strip starts in the stack)
+        stacked = 0
+        for row in rows:
+            last = max(row, key=lambda item: item["right"])
+            size = last["height"]
+            if last["right"] > reach - 3 * size:
+                continue
+            x0, x1 = int(max(0, last["left"], last["right"] - 5 * size)), int(min(width, reach + 2 * size))
+            y0, y1 = int(max(0, last["top"] - 0.5 * size)), int(min(height, last["bottom"] + 0.5 * size))
+            if x1 - x0 < 2 * size or y1 <= y0:
+                continue
+            strip = cv2.copyMakeBorder(picture[y0:y1, x0:x1], pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+            strips.append(strip)
+            places.append((last, x0, y0, stacked))
+            stacked += strip.shape[0]
+        if not strips:
+            return items
+        read: list[tuple[dict, int]] = []
+        for first in range(0, len(strips), STRIPS_PER_SHEET):
+            group = range(first, min(len(strips), first + STRIPS_PER_SHEET))
+            base = places[first][3]
+            end = places[group[-1]][3] + strips[group[-1]].shape[0]
+            sheet = np.full((end - base, max(strips[i].shape[1] for i in group), 3), 255, dtype=np.uint8)
+            for i in group:
+                top = places[i][3] - base
+                sheet[top:top + strips[i].shape[0], :strips[i].shape[1]] = strips[i]
+                sheet[top:top + strips[i].shape[0], strips[i].shape[1]:] = strips[i][:, -1:]  # the paper goes on
+            read += [(item, base) for item in _boxes(reader(sheet), 1.0)]
+        found: list[dict] = []
+        for item, base in read:
+            item.pop("places", None)
+            item["y"] += base
+            index = max(i for i, place in enumerate(places) if place[3] <= item["y"])
+            last, x0, y0, top = places[index]
+            item["top"] += base
+            item["bottom"] += base
+            size = last["height"]
+            for key in ("left", "right"):
+                item[key] = round(item[key] + x0 - pad, 1)
+            for key in ("top", "bottom", "y"):
+                item[key] = round(item[key] - top + y0 - pad, 1)
+            # Only what is read clearly: a strip of paper with a slur or a mark in it gives stray letters.
+            if (item["score"] >= SURE_ROW_END and any(ch.isalpha() for ch in item["text"])
+                    and item["left"] > last["right"] + 0.3 * size and abs(item["y"] - last["y"]) < 0.6 * size
+                    and not any(_same_words(item, other) for other in items + found)):
+                found.append(item)
+        return items + found
+    except Exception:
+        return items
 
 
 def read_korean_text(image_path: str) -> list[dict] | None:

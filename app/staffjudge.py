@@ -38,6 +38,12 @@ LIMITS = {
     "faint_ink": 0.85,
     # ... with this share of the contrast of the page's usual staff, or less.
     "faint_share": 0.3,
+    # Somewhat faint, and nothing of music on it: lines this light ...
+    "soft_ink": 0.85,
+    # ... with this share of the usual contrast, or less ...
+    "soft_share": 0.5,
+    # ... no barline, and no more noteheads than this. Real staves have barlines and notes.
+    "soft_notes": 12,
     # A shadow or a scrap: this much shorter than the page's usual staff, or more ...
     "stub_width": 0.35,
     # ... with no more barlines than this ...
@@ -55,8 +61,11 @@ def features(cards: list[dict], page: dict) -> list[dict]:
     """For every card, the numbers the decision is made on (relative to the page's other staves)."""
     if not cards:
         return []
-    contrasts = [1 - card["ink"] for card in cards if card.get("ink") is not None]
-    usual_contrast = median(contrasts) if contrasts else None
+    # The usual staff is one with barlines: on a page with many staves from the back showing through
+    # (a page that ends early, its lower half empty) the faint ones would pull a plain median down.
+    known = [card for card in cards if card.get("ink") is not None]
+    measured = [card for card in known if card.get("bars", 0) > 0] or known
+    usual_contrast = median(1 - card["ink"] for card in measured) if measured else None
     usual_width = median(card["x1"] - card["x0"] for card in cards) or 1.0
     usual_unit = median(card["unit"] for card in cards) or 1.0
     height = float(page.get("height") or 1.0)
@@ -98,6 +107,10 @@ def judge(cards: list[dict], page: dict, limits: dict | None = None) -> list[tup
         if (feature["ink"] is not None and feature["contrast"] is not None and feature["ink"] > limits["faint_ink"]
                 and feature["contrast"] < limits["faint_share"]):
             verdict.append((False, "faint"))
+        elif (feature["ink"] is not None and feature["contrast"] is not None and feature["ink"] > limits["soft_ink"]
+              and feature["contrast"] < limits["soft_share"] and feature["bars"] == 0
+              and feature["notes"] <= limits["soft_notes"]):
+            verdict.append((False, "faint, no barlines"))
         elif (feature["width"] < limits["stub_width"] and feature["bars"] <= limits["stub_bars"]
               and feature["notes"] <= limits["stub_notes"]):
             verdict.append((False, "stub"))

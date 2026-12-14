@@ -600,3 +600,65 @@ def test_words_printed_once_after_the_verses_are_verse_one():
     _lone_line_first(melody)
     assert melody[2]["lyrics"] == {"1": "Glo"}
     assert melody[1]["lyrics"] == {"1": "gels", "2": "herds"}
+
+
+def _page(lengths, sung, keys=None):
+    measures, start = [], 0.0
+    for number, length in enumerate(lengths, 1):
+        measures.append({"number": number, "start": start, "length": length})
+        start += length
+    for number, sharps in (keys or {}).items():
+        measures[number - 1]["key"] = {"sharps": sharps}
+    return {"time": {"beats": 4, "beatType": 4}, "measures": measures,
+            "parts": [{"id": "S", "notes": [_note(n) for n in sung]}], "problems": []}
+
+
+def test_one_empty_measure_at_the_end_with_a_key_of_its_own_is_left_out():
+    from app.convert import without_empty_end
+    song = without_empty_end(_page([4] * 10, range(1, 10), {10: 0}))
+    assert len(song["measures"]) == 9
+    assert len(without_empty_end(_page([4] * 10, range(1, 10)))["measures"]) == 10, "a measure of rests without one stays"
+
+
+def test_slivers_after_the_last_full_measure_beginning_with_a_key_are_left_out():
+    # The shape seen on a phone: nine full measures, then from a key of one sharp on, half-beat
+    # measures with a stray note or two and an empty full one.
+    from app.convert import without_empty_end
+    song = _page([4] * 9 + [0.5, 0.5, 0.5, 0.5, 4, 0.5, 0.5], [*range(1, 10), 10, 11, 12, 13, 15, 16], {10: 1})
+    song = without_empty_end(song)
+    assert len(song["measures"]) == 9 and max(n["measure"] for n in song["parts"][0]["notes"]) == 9
+
+
+def test_a_short_measure_at_the_end_without_a_new_key_stays():
+    from app.convert import without_empty_end
+    assert len(without_empty_end(_page([4] * 9 + [1], range(1, 11)))["measures"]) == 10  # cut by the page turn
+    assert len(without_empty_end(_page([4] * 9 + [0.5, 0.5], range(1, 12)))["measures"]) == 11
+
+
+def test_a_small_word_alone_at_the_end_of_a_row_is_looked_for_again():
+    # The reader overlooked "o!" far right of "De" (row 2 stops short of row 1). The stand-in reader
+    # "finds" it in the strip cut from the end of that row; it comes back in the page's own places.
+    from types import SimpleNamespace
+    from app import lyrics
+
+    def line(text, left, right, y, height=40):
+        return {"text": text, "score": 0.99, "left": left, "right": right, "top": y - height / 2, "bottom": y + height / 2,
+                "y": y, "height": height, "slope": None}
+
+    items = [line("in ex-cel-sis De - o! Glo", 100, 1500, 300), line("in ex-cel-sis De", 100, 900, 900),
+             line("Text: trad.", 100, 1450, 1400)]
+    picture = np.full((1600, 1600, 3), 255, dtype=np.uint8)
+    seen = []
+
+    def reader(sheet):
+        seen.append(sheet.shape)
+        # The strip of row 2 begins at x = 900 - 5 * 40 = 700, y = 880 - 20 = 860, with a margin of 60.
+        x, y = 1200 - 700 + 60, 900 - 860 + 60
+        return SimpleNamespace(txts=["o!"], scores=[0.98], boxes=[[[x, y - 15], [x + 40, y - 15], [x + 40, y + 15], [x, y + 15]]],
+                               word_results=None)
+
+    found = lyrics._row_ends(reader, picture, items)
+    assert len(seen) == 1, "one look for the whole page"
+    added = found[len(items):]
+    assert [item["text"] for item in added] == ["o!"]
+    assert abs(added[0]["left"] - 1200) < 1 and abs(added[0]["y"] - 900) < 1
