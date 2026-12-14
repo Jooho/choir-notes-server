@@ -226,7 +226,7 @@ def _card(staff, grey, page_paper: float | None = None) -> dict:
 
 
 def _note_cards(cards, verdict, grey) -> None:
-    """For the owner's collection of cases (server/tools/add_staff_case.py): the cards of this page
+    """For saving cases: the cards of this page
     are written to the file CHOIR_STAFF_CARDS names, and with CHOIR_STAFF_CARDS_ONLY=1 the reading
     stops there. Numbers only; nothing of the picture."""
     target = os.environ.get("CHOIR_STAFF_CARDS")
