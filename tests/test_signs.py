@@ -115,3 +115,31 @@ def test_a_first_ending_closed_by_dc_is_guessed_when_its_figure_was_not_read():
     signs = find_signs(page, words, [STAFF_1])
     assert {"measure": 2, "kind": "ending", "times": [1], "guessed": True} in signs
     assert {"measure": 3, "kind": "ending", "times": [2, 3, 4, 5]} in signs
+
+
+def test_a_short_measure_at_the_edge_of_a_part_of_the_song_is_no_wrong_length():
+    from app.signs import without_section_edges
+    signs = [{"measure": 4, "kind": "ending", "times": [1, 2]}, {"measure": 6, "kind": "ending", "final": True},
+             {"measure": 7, "kind": "fine"}, {"measure": 8, "kind": "verses"}, {"measure": 14, "kind": "ds"}]
+    problems = [{"measure": 8, "expected": 4.0, "actual": 1.0},   # the verse's upbeat
+                {"measure": 10, "expected": 4.0, "actual": 2.0},  # in the middle of the verse: stays
+                {"measure": 14, "expected": 4.0, "actual": 3.0},  # the measure before D.S., short by the upbeat
+                {"measure": 7, "expected": 4.0, "actual": 5.0}]   # too much is a finding wherever it stands
+    assert [p["measure"] for p in without_section_edges(problems, signs)] == [10, 7]
+    assert without_section_edges(problems, []) == problems
+
+
+def test_a_short_measure_every_singer_fills_alike_is_another_time_not_a_finding():
+    from app.signs import without_agreed_lengths
+
+    def part(name, notes):
+        return {"id": name, "notes": [{"measure": m, "beat": b, "duration": d} for m, b, d in notes]}
+
+    problems = [{"measure": 10, "expected": 4.0, "actual": 2.0}, {"measure": 12, "expected": 4.0, "actual": 3.0},
+                {"measure": 14, "expected": 4.0, "actual": 5.0}]
+    parts = [part("S", [(10, 1, 1), (10, 2, 1), (12, 1, 2), (12, 3, 1)]), part("A", [(10, 1, 1), (10, 2, 1), (12, 1, 3)]),
+             part("T", [(10, 1, 2), (12, 1, 2)]), part("B", [(10, 1, 2), (12, 1, 3)])]
+    # Measure 10: two beats for all four. Measure 12: the tenor has a hole. Measure 14: too much.
+    assert [p["measure"] for p in without_agreed_lengths(problems, parts)] == [12, 14]
+    # Two singers alone are too few to go by.
+    assert len(without_agreed_lengths(problems[:1], parts[:2])) == 1

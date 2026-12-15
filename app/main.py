@@ -27,6 +27,7 @@ from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 from .convert import musicxml_to_song
 from .headings import find_headings
 from .oddities import look as odd_readings
+from .signs import without_agreed_lengths, without_section_edges
 from .page import tidy_title, words_to_sing
 from .regroup import misgrouped, well_grouped
 from .signs import find_signs
@@ -383,6 +384,19 @@ def _piano_file(musicxml: Path) -> str | None:
     return str(piano) if piano.exists() else None
 
 
+def _every_staff(musicxml: Path) -> list[dict]:
+    """Every staff of the page as reader.py noted it, top one first (with its bend, see lyrics.py)."""
+    try:
+        layout = json.loads(_layout_file(musicxml).read_text(encoding="utf-8"))
+        if layout.get("kind") == "hymn":
+            found = [box for system in layout.get("systems") or [] for box in (system.get("sung") or []) + (system.get("dropped") or [])]
+        else:
+            found = list(layout.get("staves") or []) if layout.get("kind") == "plain" else []
+        return sorted(found, key=lambda box: box["top0"])
+    except Exception:
+        return []
+
+
 def _read_seen(musicxml: Path, words: list[dict]) -> dict | None:
     """For a page that is not a choir page with piano: what is needed to tell a piano piece with
     no singers from a hymn (see piano_solo in layout.py). reader.py noted how the staves are
@@ -423,10 +437,13 @@ def _make_song(musicxml: Path, layout: dict | None, words: list[dict], kind: str
                 staff["label"] = label
         except Exception:
             pass
+    if song.get("problems"):  # a measure in another time that every singer fills alike is no finding
+        song["problems"] = without_agreed_lengths(song["problems"], song.get("parts") or [])
     try:  # repeat signs, endings, "to Verses", "D.C.": told to the app, which works out the order
         signs = find_signs(song["musicxml"], [w for w in words if not w.get("title_only")], _top_staves(musicxml))
         if signs:
             song["signs"] = signs
+            song["problems"] = without_section_edges(song.get("problems") or [], signs)
     except Exception:  # never worth losing the page for
         pass
     try:
@@ -436,7 +453,8 @@ def _make_song(musicxml: Path, layout: dict | None, words: list[dict], kind: str
         # On a hymnal page reader.py grouped itself every part is a staff of its own: the words
         # between the upper and the lower staff of a choir system belong to the upper one.
         add_lyrics(song, song["musicxml"], words, layout if choir else None,
-                   parts_as_staves=bool(hymn and hymn.get("voices") in ("choir", "parts")))
+                   parts_as_staves=bool(hymn and hymn.get("voices") in ("choir", "parts")),
+                   staves=None if choir else _every_staff(musicxml))
         if hymn and hymn.get("voices") == "choir":
             share_with_alto(song)
     except Exception:  # words are a bonus; the notes are what matters

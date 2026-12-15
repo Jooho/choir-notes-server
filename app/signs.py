@@ -180,3 +180,59 @@ def find_signs(musicxml: str, items: list[dict], staves: list[dict]) -> list[dic
         merged[key] = {**merged.get(key, {}), **sign} if sign.get("guessed") is None else {**sign, **merged.get(key, {})}
     order = ["refrain", "verses", "repeat-start", "ending", "to", "repeat-end", "fine", "dc", "ds"]
     return sorted(merged.values(), key=lambda sign: (sign["measure"], order.index(sign["kind"])))
+
+
+# Where a part of the song ends, and where one begins.
+_ENDS_HERE = {"fine", "dc", "ds", "to", "repeat-end"}
+_BEGINS_HERE = {"verses", "refrain", "repeat-start"}
+
+
+def without_section_edges(problems: list[dict], signs: list[dict]) -> list[dict]:
+    """The measures that hold too little, without those at the edge of a part of the song.
+
+    A verse that begins with an upbeat stands after the refrain's last measure as a short measure
+    of its own, and the measure before "D.C." or "Fine" is short by as much: printed so, like the
+    first and the last measure of a page (which were never counted). A measure that holds too
+    much stays a finding wherever it stands."""
+    ends = {sign.get("measure") for sign in signs if sign.get("kind") in _ENDS_HERE
+            or (sign.get("kind") == "ending" and sign.get("final"))}
+    begins = {sign.get("measure") for sign in signs if sign.get("kind") in _BEGINS_HERE}
+    begins |= {number + 1 for number in ends if isinstance(number, int)}
+    edge = ends | begins
+    return [problem for problem in problems
+            if not (problem.get("measure") in edge and problem.get("actual", 0) < problem.get("expected", 0))]
+
+
+def without_agreed_lengths(problems: list[dict], parts: list[dict]) -> list[dict]:
+    """The measures that hold too little, without those every singer fills alike.
+
+    A measure in another time (two beats among measures of four, the new time not read) is
+    short for everyone by the same whole number of beats, each singer's notes running from its
+    first beat to its end without a hole. A misreading loses a note of one staff, not the same
+    beats of all of them. Asked for: three singers or more with notes there, all alike."""
+    kept = []
+    for problem in problems:
+        actual, expected = problem.get("actual", 0), problem.get("expected", 0)
+        if not (1 <= actual < expected and abs(actual - round(actual)) < 1e-6):
+            kept.append(problem)
+            continue
+        singing = 0
+        alike = True
+        for part in parts:
+            notes = sorted((n for n in part.get("notes", []) if n.get("measure") == problem.get("measure")),
+                           key=lambda n: n.get("beat", 0))
+            if not notes:
+                continue
+            singing += 1
+            at = 1.0
+            for note in notes:
+                if abs(note.get("beat", 0) - at) > 0.02:
+                    alike = False
+                    break
+                at += note.get("duration", 0)
+            alike = alike and abs(at - 1.0 - actual) < 0.02
+            if not alike:
+                break
+        if not (alike and singing >= 3):
+            kept.append(problem)
+    return kept

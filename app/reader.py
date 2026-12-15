@@ -540,11 +540,24 @@ def _box(staff, to_input) -> dict:
         "left": to_input((left.x, left.y[0])), "leftBottom": to_input((left.x, left.y[-1])),
         "right": to_input((right.x, right.y[0])), "rightBottom": to_input((right.x, right.y[-1])),
     }
-    return {
+    box = {
         "x0": round(float(points["left"][0]), 1), "x1": round(float(points["right"][0]), 1),
         "top0": round(float(points["left"][1]), 1), "bottom0": round(float(points["leftBottom"][1]), 1),
         "top1": round(float(points["right"][1]), 1), "bottom1": round(float(points["rightBottom"][1]), 1),
     }
+    try:
+        # How the staff runs between its ends: [x, top line, bottom line] at some twenty places. A
+        # page of an open book bends towards the fold, and the words under the staff bend with it.
+        step = max(1, len(staff.grid) // 20)
+        curve = []
+        for point in list(staff.grid[::step]) + [right]:
+            top, bottom = to_input((point.x, point.y[0])), to_input((point.x, point.y[-1]))
+            curve.append([round(float(top[0]), 1), round(float(top[1]), 1), round(float(bottom[1]), 1)])
+        if len(curve) >= 3:
+            box["curve"] = curve
+    except Exception:  # the ends alone are enough for everything else
+        pass
+    return box
 
 
 def _without_empty_measures(symbols) -> list:

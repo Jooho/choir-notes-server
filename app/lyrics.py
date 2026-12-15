@@ -464,8 +464,55 @@ def _set_tempo(song: dict, items: list[dict], first_staff_y: float, space: float
         song["tempoKnown"] = True
 
 
+def _line(curve: list[list[float]], which: int, x: float) -> float:
+    """The height of a staff's top (which 1) or bottom line (2) at x, from its noted curve."""
+    if x <= curve[0][0]:
+        return curve[0][which]
+    for before, after in zip(curve, curve[1:]):
+        if x <= after[0]:
+            share = (x - before[0]) / (after[0] - before[0]) if after[0] > before[0] else 0.0
+            return before[which] + share * (after[which] - before[which])
+    return curve[-1][which]
+
+
+def _bent(curve: list[list[float]]) -> bool:
+    """Does this staff bend (a page of an open book, towards the fold)? Its bottom line then
+    leaves the straight line between its ends by a good part of the staff's height."""
+    (x0, top, y0), (x1, _, y1) = curve[0], curve[-1]
+    if x1 - x0 < 50:
+        return False
+    off = max(abs(y - (y0 + (x - x0) / (x1 - x0) * (y1 - y0))) for x, _, y in curve)
+    return off > 0.25 * abs(y0 - top)
+
+
+def _bend_of(system: dict, staves: list[dict] | None):
+    """How the words of a line of music are set straight on a bent page: a function (x, y) → y as
+    it would stand at the middle of the line, or None when the page lies flat (or nothing was noted).
+    Just under a staff the words bend as its bottom line does, just over the next as its top line."""
+    curves = [staff.get("curve") for staff in staves or []]
+    if not curves or not all(curve and len(curve) >= 3 for curve in curves):
+        return None
+    at = system["x0"]
+    middle = lambda curve: (_line(curve, 1, at) + _line(curve, 2, at)) / 2
+    index = min(range(len(curves)), key=lambda i: abs(middle(curves[i]) - system["top"]))
+    upper = curves[index]
+    lower = curves[index + 1] if index + 1 < len(curves) else None
+    if not _bent(upper) and not (lower and _bent(lower)):
+        return None
+
+    def straight(x: float, y: float) -> float:
+        over, off = _line(upper, 2, x), _line(upper, 2, x) - _line(upper, 2, at)
+        if lower is None:
+            return y - off
+        under, off_under = _line(lower, 1, x), _line(lower, 1, x) - _line(lower, 1, at)
+        share = min(1.0, max(0.0, (y - over) / (under - over))) if under > over else 0.0
+        return y - ((1 - share) * off + share * off_under)
+
+    return straight
+
+
 def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None = None,
-               parts_as_staves: bool = False) -> dict:
+               parts_as_staves: bool = False, staves: list[dict] | None = None) -> dict:
     """`items` are read lines: text, score, left/right/top/bottom, middle `y`, true `height`
     and `slope` (tilt of the line, None for very short ones), all in photo pixels.
     `layout` is given for a choir page with piano only: where its staves lie (see reader.py).
@@ -523,6 +570,11 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
         margin = 0.15 * max(music_right - music_left, 200)
         reach_left, reach_right = music_left - margin, music_right + margin
 
+        # A bent page: every piece is first set where it would stand at the middle of the line,
+        # along the bend of the staves; what tilt is left is small and looked for around nought.
+        straight = _bend_of(system, staves)
+        tilt = 0.0 if straight else page_slope
+
         def between(slope: float) -> list[dict]:
             # Slide every line along the tilt of the page to the middle of the system, so
             # the pieces of one row of words land on the same height. One tilt for all:
@@ -536,12 +588,15 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
                 if item["right"] < reach_left or item["left"] > reach_right:
                     continue  # beside the music: a note in the margin, the desk
                 cx = (item["left"] + item["right"]) / 2
-                y = item.get("y", (item["top"] + item["bottom"]) / 2) + slope * (system["x0"] - cx)
+                y = item.get("y", (item["top"] + item["bottom"]) / 2)
+                if straight:
+                    y = straight(cx, y)
+                y += slope * (system["x0"] - cx)
                 if low < y < high:
                     found.append({**item, "y": y})
             return found
 
-        lines = between(page_slope)
+        lines = between(tilt)
         if not lines:
             continue
         step = 0.45 * median(line.get("height", line["bottom"] - line["top"]) for line in lines)
@@ -550,9 +605,9 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
             # With the right tilt the rows of words fall apart cleanly: the heights within
             # a row nearly agree. Add up the small steps between neighbours.
             heights = sorted(line["y"] for line in between(slope))
-            return sum(min(b - a, step) for a, b in zip(heights, heights[1:])) + 200 * abs(slope - page_slope)
+            return sum(min(b - a, step) for a, b in zip(heights, heights[1:])) + 200 * abs(slope - tilt)
 
-        best = min((page_slope + 0.005 * k for k in range(-12, 13)), key=scatter)
+        best = min((tilt + 0.005 * k for k in range(-12, 13)), key=scatter)
         # What stands over the next line of music is found here too: how to sing it ("dim.", "mf",
         # "D.C. al fine") and who sings it ("Verse 3: Cantor/Choir"). None of it is sung.
         lines = [line for line in between(best) if not _direction(line["text"])]
@@ -1930,6 +1985,12 @@ ROW_END_LETTERS = 32  # letters smaller than this (pixels high) are made this si
 ROW_END_REACH = 10  # how far right of a row's last word to look, in heights of its letters
 
 
+# A hole in a row of words worth a second look: wider than this many letter heights (room for a
+# syllable and its gaps), and no wider than a measure or so.
+HOLE_LEAST = 1.8
+HOLE_MOST = 9.0
+
+
 def _row_ends(reader, picture, items: list[dict]) -> list[dict]:
     """A second look at the end of each row of words that stops well short of the others: the
     reader overlooks a small word standing alone after a gap ("De - o!", the "o!" far to the right
@@ -1957,16 +2018,26 @@ def _row_ends(reader, picture, items: list[dict]) -> list[dict]:
         pad = 60
         strips, places = [], []  # places: (row's last word, x0, y0, where the strip starts in the stack)
         stacked = 0
+        wanted: list[tuple[dict, int, int, dict | None]] = []  # (the word before, from x, to x, the word after a hole)
         for row in rows:
             last = max(row, key=lambda item: item["right"])
             size = last["height"]
-            if last["right"] > reach - 3 * size:
-                continue
-            # No further than a few words' width: a long strip runs into the music (or, from the words
-            # of a neighbouring page at the edge, across the whole page), and the reader then sees
-            # nothing small on the sheet at all.
-            x0 = int(max(0, last["left"], last["right"] - 5 * size))
-            x1 = int(min(width, reach + 2 * size, last["right"] + ROW_END_REACH * size))
+            if last["right"] <= reach - 3 * size:
+                # No further than a few words' width: a long strip runs into the music (or, from the words
+                # of a neighbouring page at the edge, across the whole page), and the reader then sees
+                # nothing small on the sheet at all.
+                wanted.append((last, int(max(0, last["left"], last["right"] - 5 * size)),
+                               int(min(width, reach + 2 * size, last["right"] + ROW_END_REACH * size)), None))
+            # A hole inside a row after a syllable that says more is to come ("mer -   ful": the "ci"
+            # between them was overlooked): the hole is looked at again, with the words on both sides.
+            in_order = sorted(row, key=lambda item: item["left"])
+            for before, after in zip(in_order, in_order[1:]):
+                room = after["left"] - before["right"]
+                if before["text"].rstrip().endswith(("-", "–")) and HOLE_LEAST * size < room < HOLE_MOST * size:
+                    wanted.append((before, int(max(0, before["left"], before["right"] - 5 * size)),
+                                   int(min(width, after["right"])), after))
+        for last, x0, x1, until in wanted:
+            size = last["height"]
             y0, y1 = int(max(0, last["top"] - 0.5 * size)), int(min(height, last["bottom"] + 0.5 * size))
             if x1 - x0 < 2 * size or y1 <= y0:
                 continue
@@ -1979,7 +2050,7 @@ def _row_ends(reader, picture, items: list[dict]) -> list[dict]:
             paper = [int(v) for v in np.percentile(piece.reshape(-1, piece.shape[2]), 90, axis=0)]
             strip = cv2.copyMakeBorder(piece, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=paper)
             strips.append(strip)
-            places.append((last, x0, y0, stacked, grow, paper))
+            places.append((last, x0, y0, stacked, grow, paper, until))
             stacked += strip.shape[0]
         if not strips:
             return items
@@ -1999,7 +2070,7 @@ def _row_ends(reader, picture, items: list[dict]) -> list[dict]:
             item.pop("places", None)
             item["y"] += base
             index = max(i for i, place in enumerate(places) if place[3] <= item["y"])
-            last, x0, y0, top, grow, _ = places[index]
+            last, x0, y0, top, grow, _, until = places[index]
             item["top"] += base
             item["bottom"] += base
             size = last["height"]
@@ -2008,9 +2079,24 @@ def _row_ends(reader, picture, items: list[dict]) -> list[dict]:
             for key in ("top", "bottom", "y"):
                 item[key] = round((item[key] - top - pad) / grow + y0, 1)
             item["height"] = round(item["height"] / grow, 1)
+            if until is not None:
+                # A hole: the strip is read as one piece with the words on both sides ("mer - ci - ful,").
+                # What stands between them in it is the overlooked part, and it stands in the hole.
+                said = lambda text: [word for word in re.split(r"[\s\-–]+", text) if word]
+                whole, before, after = said(item["text"]), said(last["text"]), said(until["text"])
+                inside = whole[len(before):len(whole) - len(after)]
+                if (item["score"] >= SURE_ROW_END and inside and whole[:len(before)] == before
+                        and whole[len(whole) - len(after):] == after and len(inside) <= 3
+                        and all(word.isalpha() for word in inside) and abs(item["y"] - last["y"]) < 0.6 * size):
+                    room = until["left"] - last["right"]
+                    found.append({**item, "text": " - ".join(inside) + " -", "left": round(last["right"] + 0.2 * room, 1),
+                                  "right": round(until["left"] - 0.2 * room, 1), "y": last["y"], "top": last["top"],
+                                  "bottom": last["bottom"], "height": last["height"], "slope": None})
+                continue
             # Only what is read clearly: a strip of paper with a slur or a mark in it gives stray letters.
             if (item["score"] >= SURE_ROW_END and any(ch.isalpha() for ch in item["text"])
-                    and item["left"] > last["right"] + 0.3 * size and abs(item["y"] - last["y"]) < 0.6 * size
+                    and item["left"] > last["right"] + 0.3 * size
+                    and abs(item["y"] - last["y"]) < 0.6 * size
                     and not any(_same_words(item, other) for other in items + found)):
                 found.append(item)
         return items + found

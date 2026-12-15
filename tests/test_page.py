@@ -664,6 +664,35 @@ def test_a_small_word_alone_at_the_end_of_a_row_is_looked_for_again():
     assert abs(added[0]["left"] - 1200) < 1 and abs(added[0]["y"] - 900) < 1
 
 
+def test_a_hole_after_a_syllable_that_says_more_is_to_come_is_looked_at_again():
+    # "mer -      ful, and": the reader overlooked "ci". The hole is read again together with the
+    # words on both sides; what stands between them in that reading is put into the hole.
+    from types import SimpleNamespace
+    from app import lyrics
+
+    def line(text, left, right, y, height=40):
+        return {"text": text, "score": 0.99, "left": left, "right": right, "top": y - height / 2, "bottom": y + height / 2,
+                "y": y, "height": height, "slope": None}
+
+    items = [line("mer -", 400, 500, 300), line("ful,", 620, 700, 300), line("and", 760, 1500, 300),
+             line("par - dons all our sins.", 100, 1500, 600), line("Text: trad.", 100, 1500, 900)]
+    picture = np.full((1000, 1600, 3), 255, dtype=np.uint8)
+
+    def reader(sheet):
+        # The strip begins at the word before the hole (x = 400, y = 280 - 20), with a margin of 60.
+        return SimpleNamespace(txts=["mer - ci - ful,"], scores=[0.97], word_results=None,
+                               boxes=[[[60, 65], [360, 65], [360, 95], [60, 95]]])
+
+    added = lyrics._row_ends(reader, picture, items)[len(items):]
+    assert [item["text"] for item in added] == ["ci -"]
+    assert 500 < added[0]["left"] < added[0]["right"] < 620 and added[0]["y"] == 300
+
+    # A reading that does not hold the words on both sides is not trusted.
+    def other(sheet):
+        return SimpleNamespace(txts=["mer - ci"], scores=[0.97], word_results=None, boxes=[[[60, 65], [300, 65], [300, 95], [60, 95]]])
+    assert lyrics._row_ends(other, picture, items) == items
+
+
 def test_a_bass_staff_named_for_the_tenor_alone_is_sung_by_the_tenor_alone(tmp_path):
     """Soprano and alto on the treble staff, "Tenor" at the bass staff and no bass: three voices.
     Without a name, or with both named, the one line of the bass staff is both men's (as it was)."""
