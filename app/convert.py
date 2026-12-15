@@ -59,11 +59,16 @@ def _staff_voices(staff: m21.stream.Part) -> list[list[dict]]:
                         "duration": length, "tie": sung.tie.type if sung.tie else None,
                     })
 
-        def add(target: list[dict], line: int, offset: float, event: dict) -> None:
+        def add(target: list[dict], line: int, offset: float, event: dict, between: list[dict] | None = None) -> None:
             target.append({
                 "measure": measure.number, "beat": offset + 1, "onset": _num(measure.offset) + offset,
                 "duration": event["duration"], "midi": event["midi"], "name": event["name"], "tie": event["tie"],
             })
+            if between:
+                # What stands between the top and the bottom note of the staff: on a piano page the
+                # hand plays it with them, and the app sounds and draws it there only ("layout":
+                # "piano"). On a sung page it is as likely a misreading, and the app leaves it out.
+                target[-1]["chord"] = [{"midi": e["midi"], "name": e["name"], "tie": e["tie"]} for e in between]
             busy[line] = max(busy[line], offset + event["duration"])
 
         def resting(line: int, offset: float) -> bool:
@@ -74,7 +79,12 @@ def _staff_voices(staff: m21.stream.Part) -> list[list[dict]]:
             events = sorted(starts[offset], key=lambda e: e["midi"], reverse=True)
             if len({e["midi"] for e in events}) >= 2:
                 two_lines = True
-                add(upper, 0, offset, events[0])
+                between, taken = [], {events[0]["midi"], events[-1]["midi"]}
+                for event in events[1:-1]:
+                    if event["midi"] not in taken:
+                        taken.add(event["midi"])
+                        between.append(event)
+                add(upper, 0, offset, events[0], between)
                 add(lower, 1, offset, events[-1])
                 continue
             # One pitch only: prefer the copy written in each line's own voice.
