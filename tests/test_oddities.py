@@ -45,6 +45,13 @@ def test_parts_that_could_not_be_named():
     assert not [d for d in oddities.look(song(parts, layout="choir")) if d["reason"] == "unnamed_parts"]
 
 
+def test_a_piano_piece_has_no_voices_to_doubt():
+    # Two lines in the right hand and one in the left, the second line of the right hand coming in late.
+    parts = [("P1", notes(1, 8, 76)), ("P2", notes(5, 8, 72)), ("P3", notes(1, 8, 48))]
+    assert {d["reason"] for d in oddities.look(song(parts))} >= {"unnamed_parts"}
+    assert oddities.look(song(parts, layout="piano")) == []
+
+
 def test_a_line_read_as_parts_of_its_own_beside_the_others():
     # The last line landed as two parts of their own, from measure 7 on, while the outer parts sing throughout.
     parts = [("P1", notes(1, 9, 67)), ("P2", notes(7, 9, 62)), ("P3", notes(7, 9, 55)), ("P4", notes(1, 9, 48))]

@@ -197,7 +197,10 @@ def word_cut(song: dict) -> list[dict]:
 def look(song: dict, report: dict | None = None) -> list[dict]:
     """Every finding for one page, earliest first, each reason once per stretch."""
     found: list[dict] = []
-    for rule in (unnamed_parts, extra_parts, low_melody, crowded_part, word_cut):
+    # A piano piece has no voices to name and nobody sings: the rules about parts and words are a
+    # choir's (a hand that plays one line and then two is no "part that starts late").
+    rules = () if song.get("layout") == "piano" else (unnamed_parts, extra_parts, low_melody, crowded_part, word_cut)
+    for rule in rules:
         found += rule(song)
     found += uneven_systems(song, report)
     found += merged_measure(song, report)
