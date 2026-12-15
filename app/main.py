@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -54,6 +56,11 @@ MAX_WAITING = int(os.environ.get("CHOIR_MAX_WAITING", "8"))
 # The app's access code is in every copy of the app, so it stops nobody who wants in.
 # What protects the server is this: how many photos one internet address may send in an hour (0 = no limit).
 MAX_PER_HOUR = int(os.environ.get("CHOIR_MAX_PER_HOUR", "60"))
+# A phone that says which one it is (a made-up number of its own, X-Device) is counted by itself with
+# the number above, so that people who share one address (a church's Wi-Fi) do not use up each
+# other's share. Anyone can make up such numbers, so the address keeps a count of its own as well:
+# this many photos an hour from all its phones together (0 = no limit).
+ADDRESS_PER_HOUR = int(os.environ.get("CHOIR_ADDRESS_PER_HOUR", "300"))
 # The quick look at a page before it is read (POST /layout) costs a second or two and is counted
 # apart: a person crops a page or two for every photo that is read (0 = no limit).
 # One more look at the rooms under the staves for words the first reading passed over (0 = off).
@@ -118,7 +125,7 @@ class Gate:
 app.add_middleware(Gate)
 # The phone app calls the server natively; only a web view (testing in a browser) needs this.
 # Every analysis still needs the secret key.
-app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["GET", "POST"], allow_headers=["X-API-Key"])
+app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["GET", "POST"], allow_headers=["X-API-Key", "X-Device"])
 # An old home computer can only afford one analysis at a time (about 1.6 GB of memory each).
 _one_at_a_time = asyncio.Lock()
 _waiting = 0  # photos in this server: the one being read and those in line behind it
@@ -127,6 +134,8 @@ _recent: deque[float] = deque(maxlen=10)  # how long the last photos took, in se
 
 _asked: dict[str, deque[float]] = {}  # internet address -> when its recent photos arrived
 _looked: dict[str, deque[float]] = {}  # the same for the quick looks (POST /layout)
+_phones: dict[str, deque[float]] = {}  # the same for each phone that said which one it is (see _device)
+_shared: dict[str, deque[float]] = {}  # ... and for the address such phones share
 _last_sweep = float("-inf")  # when quiet addresses were last forgotten
 _layout_waiting = 0  # quick looks in this server now
 
@@ -135,11 +144,49 @@ def _caller(request: Request) -> str:
     """The phone's address. Behind a tunnel or proxy the real one is in a header."""
     for name in ("cf-connecting-ip", "x-real-ip"):
         if request.headers.get(name):
-            return request.headers[name].strip()
+            return _network(request.headers[name].strip())
     forwarded = request.headers.get("x-forwarded-for", "")
     if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+        return _network(forwarded.split(",")[0].strip())
+    return _network(request.client.host) if request.client else "unknown"
+
+
+def _network(address: str) -> str:
+    """The address as it is counted. A home or a phone has one address of the old kind, but of the
+    new kind (IPv6) a whole network of them (a /64) to choose from: counted one by one, a new one for
+    every photo would never reach the limit. So those are counted by their network."""
+    try:
+        found = ipaddress.ip_address(address.split("%")[0])
+    except ValueError:
+        return address[:64]
+    if found.version == 6:
+        if found.ipv4_mapped:
+            return str(found.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{found}/64", strict=False).network_address) + "/64"
+    return str(found)
+
+
+_DEVICE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+
+
+def _device(request: Request) -> str | None:
+    """The made-up number a phone sends to be counted by itself (X-Device); None when it sends none
+    (an app before 1.1.18) or something else. It says nothing about the phone or its owner, is kept
+    in memory only and forgotten after an hour, like the address."""
+    sent = request.headers.get("x-device", "")
+    return sent if _DEVICE.match(sent) else None
+
+
+def _had_its_share(request: Request, now: float | None = None) -> bool:
+    """Counts this photo; true when no more are taken this hour. A phone that says which one it is
+    has its own share and its address a larger one for all its phones; any other is counted by its
+    address alone, as always."""
+    address, phone = _caller(request), _device(request)
+    if phone is None:
+        return _over_limit(address, now)
+    if _over_limit(phone, now, book=_phones):
+        return True
+    return _over_limit(address, now, book=_shared, limit=ADDRESS_PER_HOUR)
 
 
 def _over_limit(address: str, now: float | None = None, book: dict | None = None, limit: int | None = None) -> bool:
@@ -166,7 +213,7 @@ def _forget_quiet(now: float) -> None:
     if now - _last_sweep < 60:
         return
     _last_sweep = now
-    for book in (_asked, _looked):
+    for book in (_asked, _looked, _phones, _shared):
         for key in [k for k, v in book.items() if not v or now - v[-1] > 3600]:
             del book[key]
 
@@ -488,7 +535,7 @@ async def analyze(request: Request, photo: UploadFile = File(...), words: str | 
     if _waiting >= MAX_WAITING:
         log.info("turned a photo away: %d already here", _waiting)
         return _refuse(429, "busy", "Too many photos are waiting. Try again in a few minutes.", max(30, min(600, round(_load()["averageSeconds"]))))
-    if _over_limit(_caller(request)):
+    if _had_its_share(request):
         log.info("turned a photo away: this address has had %d in the last hour", MAX_PER_HOUR)
         return _refuse(429, "limit", "Too many photos from this address. Try again in an hour.", 3600)
     suffix = Path(photo.filename or "").suffix.lower()
