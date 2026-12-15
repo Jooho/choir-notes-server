@@ -384,8 +384,12 @@ def _hymn(ordered, found, picture, cleaned: bool):
             first = max(staff.min_x, below.min_x)
             joined = any(first - 3 * unit <= x <= first + 1.5 * unit for x in places) \
                 or sum(1 for x in places if x > first + 3 * unit) >= 2
-            # (Not what runs down beside two lines of music whose barlines stand at other places: the fold.)
-            if joined and pages.apart(bars[index], bars[index + 1], unit, start, end):
+            # (Not what runs down beside two lines of music whose barlines stand at other places: the fold.
+            # Barlines that run through both staves settle it the other way: one system, whatever the
+            # barlines found on each staff alone seem to say. A piano piece from a PDF had its first
+            # two staves taken apart, 24 measures for 20.)
+            through = sum(1 for x in places if x > first + 3 * unit)
+            if joined and not through and pages.apart(bars[index], bars[index + 1], unit, start, end):
                 joined = False
                 folded = True
         else:

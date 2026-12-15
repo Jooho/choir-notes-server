@@ -952,19 +952,23 @@ def _notes_together(staff: m21.stream.Part) -> dict:
     different notes start there, and the lowest and highest note of the staff."""
     together: list[int] = []
     pitches: list[int] = []
-    for measure in staff.getElementsByClass(m21.stream.Measure):
+    moments: list[tuple[int, float]] = []
+    for index, measure in enumerate(staff.getElementsByClass(m21.stream.Measure)):
         starts: dict[float, set[int]] = {}
         for stream in list(measure.voices) or [measure]:
             for element in stream.notesAndRests:
                 if not element.isRest:
                     starts.setdefault(_num(element.offset), set()).update(pitch.midi for pitch in element.pitches)
-        for notes in starts.values():
+        for offset, notes in starts.items():
             together.append(len(notes))
             pitches.extend(notes)
-    return {"together": together, "low": min(pitches, default=0), "high": max(pitches, default=0)}
+            moments.append((index, offset))
+    # "moments": when notes start on this staff (measure counted from 0, place in the measure).
+    return {"together": together, "low": min(pitches, default=0), "high": max(pitches, default=0), "moments": moments}
 
 
 def musicxml_to_song(path: str, layout: dict | None = None, seen: dict | None = None, piano: str | None = None,
+                     kind: str | None = None,
                      hymn: dict | None = None) -> dict:
     """`layout` is what reader.py left next to the file for a choir page with piano
     (None for every other page, which is then read as it always was).
@@ -1064,7 +1068,11 @@ def musicxml_to_song(path: str, layout: dict | None = None, seen: dict | None = 
         "problems": problems,
     }
     try:
-        if seen and piano_solo(seen.get("joins"), seen.get("words"), [_notes_together(staff) for staff in staves]):
+        # `kind`: what the person said the score is, before it was read ("piano": nobody sings,
+        # "sing": it is sung); then nothing is judged here.
+        if kind == "piano" and not layout:
+            song["layout"] = "piano"
+        elif kind != "sing" and seen and piano_solo(seen.get("joins"), seen.get("words"), [_notes_together(staff) for staff in staves]):
             song["layout"] = "piano"
     except Exception:  # a doubt is never worth losing the page for: it stays a hymn
         pass

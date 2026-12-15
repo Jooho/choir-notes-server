@@ -136,6 +136,27 @@ def _for_keys(staff: dict) -> bool:
     return alone >= ALONE_SHARE * len(together) and staff.get("high", 0) - staff.get("low", 0) >= WIDE_RANGE
 
 
+# Two hands that go their own ways: of all the moments a note starts on either staff, no more than
+# this share starts on both. And a staff that is one line of notes: this share of its moments.
+OWN_WAYS = 0.6
+ONE_LINE = 0.95
+
+
+def _own_ways(upper: dict, lower: dict) -> bool:
+    """Do the two staves move in rhythms of their own? Four voices on two staves sing nearly every
+    note together; two hands seldom do (one keeps a pattern going while the other plays the tune
+    or waits). False when the moments are not known or too few to tell."""
+    first, second = set(map(tuple, upper.get("moments") or [])), set(map(tuple, lower.get("moments") or []))
+    if min(len(first), len(second)) < ENOUGH_MOMENTS:
+        return False
+    return len(first & second) <= OWN_WAYS * len(first | second)
+
+
+def _one_line(staff: dict) -> bool:
+    together = staff.get("together") or []
+    return len(together) >= ENOUGH_MOMENTS and sum(1 for count in together if count == 1) >= ONE_LINE * len(together)
+
+
 def piano_solo(joins: list[list[float]] | None, words: int | None, staves: list[dict]) -> bool:
     """Is this page a piano piece with no singers? False whenever that is not clear.
 
@@ -146,4 +167,12 @@ def piano_solo(joins: list[list[float]] | None, words: int | None, staves: list[
         return False
     if words > STRAY_WORDS:
         return False
-    return len(staves) == 2 and any(_for_keys(staff) for staff in staves)
+    if len(staves) != 2:
+        return False
+    if any(_for_keys(staff) for staff in staves):
+        return True
+    # A piece whose notes are plain (a tune over single bass notes: no thick chords, no wide line)
+    # is still no hymn when the two staves go their own ways and one of them is a single line: in a
+    # hymn on two staves each staff holds two voices, and all four move together. (A piano piece
+    # from a PDF, Dec 2026: its simpler pages were read as four voices.)
+    return _own_ways(staves[0], staves[1]) and any(_one_line(staff) for staff in staves)

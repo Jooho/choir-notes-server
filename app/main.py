@@ -400,7 +400,7 @@ def _read_seen(musicxml: Path, words: list[dict]) -> dict | None:
         return None
 
 
-def _make_song(musicxml: Path, layout: dict | None, words: list[dict]) -> dict:
+def _make_song(musicxml: Path, layout: dict | None, words: list[dict], kind: str | None = None) -> dict:
     """The engine's answer made into the song the app plays, with its words. Heavy work for the
     processor: run beside the server's own thread, so other requests are answered meanwhile."""
     try:
@@ -408,7 +408,7 @@ def _make_song(musicxml: Path, layout: dict | None, words: list[dict]) -> dict:
         seen = _read_seen(musicxml, words) if READ_LYRICS and not layout else None
         hymn = None if layout else _read_hymn(musicxml)
         song = musicxml_to_song(str(musicxml), layout, seen, _piano_file(musicxml) if layout else None,
-                                hymn=hymn)
+                                hymn=hymn, kind=kind)
     except Exception as error:  # the engine wrote something music21 cannot make sense of
         log.warning("could not understand the engine's answer: %s", error)
         raise HTTPException(422, "The score was read but could not be understood.")
@@ -459,7 +459,7 @@ async def health() -> dict:
 
 @app.post("/analyze")
 async def analyze(request: Request, photo: UploadFile = File(...), words: str | None = Form(default=None),
-                  framed: str | None = Form(default=None), x_api_key: str | None = Header(default=None)) -> dict:
+                  framed: str | None = Form(default=None), kind: str | None = Form(default=None), x_api_key: str | None = Header(default=None)) -> dict:
     global _waiting
     _check_key(x_api_key)
     # Said before any work is done, so the app can tell the person at once.
@@ -550,7 +550,7 @@ async def analyze(request: Request, photo: UploadFile = File(...), words: str | 
                 _recent.append(time.monotonic() - began)
         finally:
             _waiting -= 1
-        song = await asyncio.get_running_loop().run_in_executor(None, _make_song, musicxml, layout, words)
+        song = await asyncio.get_running_loop().run_in_executor(None, _make_song, musicxml, layout, words, kind if kind in ("piano", "sing") else None)
         song["analysisSeconds"] = round(time.monotonic() - started, 1)
         log.info("photo read in %.1f s", song["analysisSeconds"])
         return song

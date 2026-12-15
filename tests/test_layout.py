@@ -90,6 +90,28 @@ def test_a_hymn_joined_like_a_piano_piece_stays_a_hymn():
     assert not piano_solo(PIANO_PAGE, 0, [TWO_SINGERS, one_voice])
 
 
+def test_plain_notes_are_a_piano_piece_when_the_hands_go_their_own_ways():
+    # A tune over single bass notes: no thick chords, no wide line. The left hand keeps four
+    # quarters going in every measure; the right waits seven measures, then plays in eighths.
+    left = {"together": [1] * 80, "low": 42, "high": 62, "moments": [(m, float(b)) for m in range(20) for b in range(4)]}
+    right = {"together": [1] * 48 + [2] * 14, "low": 69, "high": 81,
+             "moments": [(m, b / 2) for m in range(7, 20) for b in (0, 2, 4, 5, 6)][:62]}
+    assert piano_solo(PIANO_PAGE, 0, [right, left])
+    # Four voices on two staves that sing every note together stay a hymn, also with one voice alone below.
+    together = [(m, float(b)) for m in range(8) for b in range(4)]
+    women = {**TWO_SINGERS, "moments": together}
+    men_as_one = {"together": [1] * 32, "low": 45, "high": 62, "moments": together}
+    assert not piano_solo(PIANO_PAGE, 0, [women, men_as_one])
+    # Staves in rhythms of their own, each with two voices: no single line, no piano.
+    apart = {**TWO_SINGERS_LOW, "moments": [(m, b + 0.5) for m in range(8) for b in range(4)]}
+    assert not piano_solo(PIANO_PAGE, 0, [women, apart])
+    # Too little to tell (a last page of a few measures), or moments not known.
+    assert not piano_solo(PIANO_PAGE, 0, [{**right, "moments": right["moments"][:8]}, left])
+    assert not piano_solo(PIANO_PAGE, 0, [{k: v for k, v in right.items() if k != "moments"}, left])
+    # Words to sing still settle it.
+    assert not piano_solo(PIANO_PAGE, 9, [right, left])
+
+
 def test_a_page_with_words_to_sing_is_never_a_piano_piece():
     assert not piano_solo(PIANO_PAGE, 12, [CHORDS, LEFT_HAND])
     assert not piano_solo(PIANO_PAGE, 4, [CHORDS, LEFT_HAND])
