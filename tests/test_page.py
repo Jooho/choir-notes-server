@@ -682,3 +682,12 @@ def test_a_bass_staff_named_for_the_tenor_alone_is_sung_by_the_tenor_alone(tmp_p
     assert notes(_song(tmp_path, xml, hymn=hymn))["B"] == ["E3", "F#3", "G3"]
     named = notes(_song(tmp_path, xml, hymn={**hymn, "men": "tenor"}))
     assert named["T"] == ["E3", "F#3", "G3"] and named["B"] == []
+
+
+def test_staves_with_their_barlines_at_other_places_are_lines_one_after_the_other():
+    # What runs down beside both (the fold of the book) does not make them one system.
+    assert page.apart([100, 300, 520, 700, 900], [100, 240, 430, 610, 800, 900], 10, 100, 900)
+    # Sung together: the barlines stand in the same places.
+    assert not page.apart([100, 300, 520, 700, 900], [100, 302, 518, 701, 900], 10, 100, 900)
+    # Too few barlines to tell.
+    assert not page.apart([100, 500, 900], [100, 300, 900], 10, 100, 900)

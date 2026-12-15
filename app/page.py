@@ -195,6 +195,24 @@ def aligned(upper: list[float], lower: list[float], unit: float, start: float | 
     return matched >= 2 and matched >= 0.7 * max(len(upper), len(lower))
 
 
+def apart(upper: list[float], lower: list[float], unit: float, start: float | None = None,
+          end: float | None = None) -> bool:
+    """Do two staves clearly have their barlines at other places? Then they are two lines of music one
+    after the other, whatever seems to join them at their left end: the fold of the book or the edge
+    of the page runs down beside every staff like a system's line. Staves sung at the same time have
+    their barlines in the same places, always. True only with enough barlines on both to tell."""
+    if start is not None:
+        upper = [x for x in upper if x > start + 2 * unit]
+        lower = [x for x in lower if x > start + 2 * unit]
+    if end is not None:
+        upper = [x for x in upper if x < end - 2 * unit]
+        lower = [x for x in lower if x < end - 2 * unit]
+    if len(upper) < 3 or len(lower) < 3:
+        return False
+    matched = sum(1 for x in upper if any(abs(x - y) <= 1.0 * unit for y in lower))
+    return matched == 0
+
+
 # --- Names printed beside the staves -----------------------------------------------------------
 
 _LABELS = [

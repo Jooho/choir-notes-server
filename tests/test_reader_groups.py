@@ -110,3 +110,13 @@ def test_a_first_measure_with_nothing_in_it_is_taken_away():
     score = _score([start, note], [start + note, note])
     assert not reader._without_empty_start(score)
     assert len(next(score.iter("part")).findall("measure")) == 2
+
+
+def test_lines_of_music_the_fold_seems_to_join_are_kept_apart():
+    # The fold of the book ran down beside every staff; the barlines say two systems of two.
+    folded = {**plan(2, 2), "folded": True}
+    assert reader._joins_apart(folded, groups(4))
+    assert reader._joins_apart(folded, groups(2))
+    assert not reader._joins_apart(folded, groups(2, 2))
+    # Without a fold the engine's own grouping stands.
+    assert not reader._joins_apart(plan(2, 2), groups(4))

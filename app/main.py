@@ -29,6 +29,7 @@ from .headings import find_headings
 from .oddities import look as odd_readings
 from .page import tidy_title, words_to_sing
 from .regroup import misgrouped, well_grouped
+from .signs import find_signs
 from .lyrics import (_marking, add_lyrics, given_words, korean_title_lines, read_korean_text, read_text, share_with_alto,
                      staff_labels, straighten, words_between_staves)
 
@@ -244,13 +245,13 @@ def _check_picture(image: Path) -> None:
         raise HTTPException(413, "The photo is too large.")
 
 
-def _tidied(image: Path) -> Path:
+def _tidied(image: Path, framed: bool = False) -> Path:
     """The tidied picture of a photo (see tidy.py), or the photo itself when that fails: tidying
-    never fails a reading."""
+    never fails a reading. `framed`: the person marked the music themselves; nothing is cut away."""
     try:
         from .tidy import tidy
         target = image.with_name("tidy.png")
-        if tidy(str(image), str(target)):
+        if tidy(str(image), str(target), framed):
             return target
     except Exception as error:
         log.warning("could not tidy the photo, reading it as it is: %s", error)
@@ -351,6 +352,20 @@ def _read_hymn(musicxml: Path) -> dict | None:
     return layout if isinstance(layout, dict) and layout.get("kind") == "hymn" else None
 
 
+def _top_staves(musicxml: Path) -> list:
+    """Where the staves of every line of music lie in the picture (top one first), as reader.py noted it:
+    signs such as "Final" and "D.C." are looked for just above these (see signs.py)."""
+    try:
+        layout = json.loads(_layout_file(musicxml).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(layout, dict):
+        return []
+    if layout.get("kind") == "hymn":
+        return [sorted(system["sung"], key=lambda box: box["top0"]) for system in layout.get("systems") or [] if system.get("sung")]
+    return list(layout.get("staves") or []) if layout.get("kind") == "plain" else []
+
+
 def _note_words(image: Path, words: list[dict]) -> None:
     """Leaves the words read off a picture next to it, for reader.py: the names printed beside
     the staves ("Descant", "Melody") say which staves are sung. Deleted with the picture."""
@@ -408,6 +423,12 @@ def _make_song(musicxml: Path, layout: dict | None, words: list[dict]) -> dict:
                 staff["label"] = label
         except Exception:
             pass
+    try:  # repeat signs, endings, "to Verses", "D.C.": told to the app, which works out the order
+        signs = find_signs(song["musicxml"], [w for w in words if not w.get("title_only")], _top_staves(musicxml))
+        if signs:
+            song["signs"] = signs
+    except Exception:  # never worth losing the page for
+        pass
     try:
         if hymn:  # a hymnal page: names, marks, credits and a descant's words are no words to sing
             # Marks printed among the words ("p", "rit.", "e dim."): not words either.
@@ -438,7 +459,7 @@ async def health() -> dict:
 
 @app.post("/analyze")
 async def analyze(request: Request, photo: UploadFile = File(...), words: str | None = Form(default=None),
-                  x_api_key: str | None = Header(default=None)) -> dict:
+                  framed: str | None = Form(default=None), x_api_key: str | None = Header(default=None)) -> dict:
     global _waiting
     _check_key(x_api_key)
     # Said before any work is done, so the app can tell the person at once.
@@ -487,7 +508,8 @@ async def analyze(request: Request, photo: UploadFile = File(...), words: str | 
                 # A page drawn from a PDF may come with its words as text: exact, where reading them
                 # off the picture is not. Such a page is upright already, and nothing is read from it.
                 if TIDY and not sent_words:  # words that came with a page belong to that very picture
-                    image = await loop.run_in_executor(None, _tidied, image)
+                    # (`framed`: the person marked the music on the photo in the app; it is read as it is.)
+                    image = await loop.run_in_executor(None, _tidied, image, framed == "1")
                 given = given_words(sent_words, str(image)) if READ_LYRICS else None
                 if given:
                     words = given

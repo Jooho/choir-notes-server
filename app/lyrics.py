@@ -636,6 +636,9 @@ def _first_language(rows: list[list[dict]], languages: int) -> list[list[dict]]:
 
 # The heading of a verse or refrain and who sings it: "Verse 3: Cantor/Choir", "Refrain:", "Cantor/All".
 _SECTION = re.compile(r"^\s*(?:verses?|refrain|chorus|antiphon|response|descant)\s*\d*(?:\s*[-–,&]\s*\d+)*\s*[:.]", re.I)
+# A longer heading that ends with who sings: "Alternate Verses for the Easter Vigil: Cantor/Choir".
+_HEADING = re.compile(r"^\s*(?:(?:alternate|additional|optional|other)\s+)?(?:verses?|refrain|chorus|antiphon|response)\b[^:]{0,50}:"
+                      r"\s*(?:cantor|choir|all|assembly|congregation|leader|soloist|men|women)(?:\s*[/&]\s*\w+)*\s*\.?\s*$", re.I)
 _SINGERS = re.compile(r"^\s*(?:cantor|choir|all|assembly|congregation|leader|soloist|men|women)"
                       r"(?:\s*[/&]\s*(?:cantor|choir|all|assembly|congregation|leader|soloist|men|women))+\s*[:.]?\s*$", re.I)
 # The names of the voices printed at a staff, and nothing else: "Soprano", "Alto/Contralto", "Tenor & Bass".
@@ -674,7 +677,7 @@ def _direction(text: str) -> bool:
     """Is this read line a direction of the page (how loud, who sings, where to go on) and no words to sing?"""
     if any(_hangul(ch) for ch in text):
         return False
-    return bool(_marking(text) or _SECTION.match(text) or _SINGERS.match(text) or _GO_ON.match(text) or _VOICES.match(text))
+    return bool(_marking(text) or _SECTION.match(text) or _HEADING.match(text) or _SINGERS.match(text) or _GO_ON.match(text) or _VOICES.match(text))
 
 
 def _without_owner_lines(rows: list[list[dict]]) -> list[list[dict]]:
@@ -767,10 +770,40 @@ def _edges(measures: list[dict], text_left: float, text_right: float) -> tuple[b
         edges += [(a["right"] + b["left"]) / 2 for a, b in zip(measures, measures[1:])]
         edges.append(max(measures[-1]["right"], text_right) + 1)
     else:
-        # The engine put measures on top of each other: share the row of words evenly.
-        width = (text_right - text_left) / len(measures)
-        edges = [text_left + width * i for i in range(len(measures) + 1)]
+        edges = _edges_by_middles(measures, text_left, text_right)
+        trusted = edges is not None  # (the heads count again, each inside its measure's edges: see the callers)
+        if edges is None:
+            # The engine put measures on top of each other: share the row of words evenly.
+            width = (text_right - text_left) / len(measures)
+            edges = [text_left + width * i for i in range(len(measures) + 1)]
     return trusted, edges
+
+
+def _edges_by_middles(measures: list[dict], text_left: float, text_right: float) -> list[float] | None:
+    """The edges of measures that overlap only because a few notes were put in the measure beside
+    theirs: each measure still has its middle (the median of its notes) clearly right of the one
+    before. An edge then lies between the notes of the two that are on their own side of the other's
+    middle. (Sharing the row of words evenly, the other way out, is wrong whenever the words do not
+    run the whole line: a line that ends in a long "Glo-" had its few syllables spread over every
+    measure.) None when the middles do not follow each other."""
+    middles = []
+    for measure in measures:
+        xs = sorted(float(note["x"]) for note in measure.get("notes", []) if "x" in note)
+        if not xs:
+            return None
+        middles.append(xs[len(xs) // 2] if len(xs) % 2 else (xs[len(xs) // 2 - 1] + xs[len(xs) // 2]) / 2)
+    if any(b <= a + 20 for a, b in zip(middles, middles[1:])):
+        return None
+    edges = [min(measures[0]["left"], text_left) - 1]
+    for index in range(len(measures) - 1):
+        before = [float(n["x"]) for n in measures[index]["notes"] if "x" in n and n["x"] < middles[index + 1]]
+        after = [float(n["x"]) for n in measures[index + 1]["notes"] if "x" in n and n["x"] > middles[index]]
+        low, high = max(before), min(after)
+        edges.append((low + high) / 2 if low <= high else (middles[index] + middles[index + 1]) / 2)
+    edges.append(max(measures[-1]["right"], text_right) + 1)
+    if any(b <= a for a, b in zip(edges, edges[1:])):
+        return None
+    return edges
 
 
 def _places(notes: list[dict], heads: list[dict], exact: bool, left: float, right: float,
@@ -921,7 +954,7 @@ def _hang(rows: list[list[dict]], lines: list[dict], measures: list[dict], melod
     places: dict[int, list[tuple[float, dict]]] = {}
     with_held: dict[int, list[tuple[float, dict]]] = {}
     for position, measure in enumerate(measures):
-        heads = [n for n in measure["notes"] if n["staff"] == 1] if trusted else []
+        heads = [n for n in measure["notes"] if n["staff"] == 1 and edges[position] <= n["x"] <= edges[position + 1]] if trusted else []
         notes_here = melody_by_measure.get(measure["number"], [])
         places[measure["number"]] = _places(notes_here, heads, exact,
                                             edges[position], edges[position + 1], measure_length,
@@ -1497,7 +1530,7 @@ def _serve_below(upper: dict[int, list[dict]], upper_lower: dict[int, list[dict]
             continue
         words = sorted(left_over.get(number, []), key=lambda w: w["x"])
         if words:
-            heads = [n for n in measure["notes"] if n["staff"] == 1] if trusted else []
+            heads = [n for n in measure["notes"] if n["staff"] == 1 and edges[position] <= n["x"] <= edges[position + 1]] if trusted else []
             spots = _places(every, heads, True, edges[position], edges[position + 1], measure_length, columns.get(number))
             extra = _quick_notes(spots, 0.0, True)
             for place, word in zip(_match([w["x"] for w in words], [x for x, _ in spots], extra, _sharing(words, height)), words):

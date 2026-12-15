@@ -191,6 +191,46 @@ def _page_columns(grey) -> tuple[float, float]:
     return left / scale, right / scale
 
 
+def _crosses_edge(grey, staff, left_side: bool) -> bool:
+    """Does this staff really run on over the edge of the page at its own height? The edge of an open
+    book leans in a photo, and beside the fold the page lies in shadow, so the column where the paper
+    "turns darker" (see _page_columns) can lie well inside the page, right of where its staves begin
+    (the clefs and the line that joins the staves were then cut off, and every staff was read as a
+    line of its own). At the height of the staff the fold or the edge is the
+    darkest column just outside that place: only a staff that reaches well beyond it has run on."""
+    height, width = grey.shape[:2]
+    size = max(float(staff.max_y - staff.min_y), 1.0)
+    top, bottom = int(max(0, staff.min_y - 3 * size)), int(min(height, staff.max_y + 3 * size))
+    if bottom - top < 4:
+        return True
+    scale = min(1.0, 1000 / max(height, width))
+    band = grey[top:bottom]
+    small = cv2.resize(band, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else band
+    profile = np.percentile(small, 75, axis=0)
+    left, right = pages.page_bounds([float(value) for value in profile])
+    count = len(profile)
+    reach = max(3, int(0.12 * count))
+    unit = float(staff.average_unit_size)
+    if left_side:
+        if left <= 0:
+            return False  # at this height the paper goes on to the edge of the photo
+        start = max(0, left - reach)
+        beside = profile[start:left + 1]
+        at = int(np.argmin(beside))
+        # (A fold is a dark valley; where the paper beside the page is evenly darker, the edge is the bound itself.)
+        fold = (start + at if beside[at] < 0.92 * float(np.median(beside)) else left) / scale
+        if os.environ.get("CHOIR_SHOW_JOINS"):
+            engine.eprint("layout: left edge at staff", round(staff.min_y), "bound", round(left / scale), "fold", round(fold), "staff begins", round(staff.min_x))
+        return staff.min_x < fold - 4 * unit
+    if right >= count:
+        return False
+    end = min(count, right + reach)
+    beside = profile[right - 1:end]
+    at = int(np.argmin(beside))
+    fold = (right - 1 + at if beside[at] < 0.92 * float(np.median(beside)) else right) / scale
+    return staff.max_x > fold + 4 * unit
+
+
 def _card(staff, grey, page_paper: float | None = None) -> dict:
     """What staffjudge.py decides on for one staff: plain numbers (see CARD_FIELDS there)."""
     height, width = grey.shape[:2]
@@ -268,14 +308,17 @@ def _clean(ordered, picture):
         high = right - 0.5 * unit if right < width else float("inf")
         cut_back = []
         for staff in kept:
-            if staff.min_x < low - unit or staff.max_x > high + unit:
+            # (Only a staff that reaches beyond the fold or the edge at its own height: see _crosses_edge.)
+            over_left = staff.min_x < low - unit and _crosses_edge(grey, staff, True)
+            over_right = staff.max_x > high + unit and _crosses_edge(grey, staff, False)
+            if over_left or over_right:
                 # Its lines begin and end where those of the other staves do: no further than that.
                 if column is not None:
                     begin, end = pages.column_at(column, (staff.min_y + staff.max_y) / 2)
-                    staff = _trimmed(staff, max(low, begin - 1.5 * unit) if staff.min_x < low - unit else low,
-                                     min(high, end + 1.5 * unit) if staff.max_x > high + unit else high)
+                    staff = _trimmed(staff, max(low, begin - 1.5 * unit) if over_left else float("-inf"),
+                                     min(high, end + 1.5 * unit) if over_right else float("inf"))
                 else:
-                    staff = _trimmed(staff, low, high)
+                    staff = _trimmed(staff, low if over_left else float("-inf"), high if over_right else float("inf"))
             if staff is not None:
                 cut_back.append(staff)
         kept = cut_back
@@ -327,6 +370,7 @@ def _hymn(ordered, found, picture, cleaned: bool):
     labels = pages.labels_of(boxes, _words(_mapping.get("image", ""))) if to_input is not None else [[] for _ in ordered]
     _named["men"] = pages.lone_men(boxes, _words(_mapping.get("image", ""))) if to_input is not None else None
     described = []
+    folded = False
     for index, staff in enumerate(ordered):
         joins = found[index] if index < len(found) else []
         below = ordered[index + 1] if index + 1 < len(ordered) else None
@@ -340,6 +384,10 @@ def _hymn(ordered, found, picture, cleaned: bool):
             first = max(staff.min_x, below.min_x)
             joined = any(first - 3 * unit <= x <= first + 1.5 * unit for x in places) \
                 or sum(1 for x in places if x > first + 3 * unit) >= 2
+            # (Not what runs down beside two lines of music whose barlines stand at other places: the fold.)
+            if joined and pages.apart(bars[index], bars[index + 1], unit, start, end):
+                joined = False
+                folded = True
         else:
             joined = False
         described.append({
@@ -359,7 +407,7 @@ def _hymn(ordered, found, picture, cleaned: bool):
     if plan["uniform"] and not regrouped and not named:
         # The engine groups such a page well: left to it, as always, unless it splits up what is
         # joined (see _group).
-        return {**plan, "engine": True}
+        return {**plan, "engine": True, "folded": folded}
     engine.eprint("layout: hymnal page,", plan["voices"], [len(s["sung"]) for s in plan["systems"]],
                   "descant dropped" if plan["descant"] else "")
     return plan
@@ -392,7 +440,10 @@ def _group(debug, staffs, brace_dot):
             hymn = None
         if hymn is not None and hymn.get("engine"):
             grouped = _engine_group(debug, ordered if cleaned else staffs, brace_dot)
-            if not _splits_joined(hymn, grouped):
+            if os.environ.get("CHOIR_SHOW_JOINS"):
+                engine.eprint("layout: plan", [len(system["staves"]) for system in hymn["systems"]], hymn.get("folded"),
+                              "engine", [len(group.staffs) for group in grouped])
+            if not _splits_joined(hymn, grouped) and not _joins_apart(hymn, grouped):
                 _seen.clear()
                 if found is not None:
                     _seen.update(staffs=ordered, joins=found)
@@ -423,6 +474,14 @@ def _splits_joined(plan: dict, grouped) -> bool:
     want = [len(system["staves"]) for system in plan["systems"]]
     sizes = [len(group.staffs) for group in grouped]
     return len(want) >= 2 and min(want) >= 2 and len(sizes) > len(want) and min(sizes) < min(want)
+
+
+def _joins_apart(plan: dict, grouped) -> bool:
+    """Whether the engine's own grouping put together lines of music that only the fold of the book
+    seems to join (see page.apart), or lost some of them: it made other systems than the plan has."""
+    want = [len(system["staves"]) for system in plan["systems"]]
+    sizes = [len(group.staffs) for group in grouped]
+    return bool(plan.get("folded")) and sizes != want
 
 
 def _repair(debug, multi_staffs):

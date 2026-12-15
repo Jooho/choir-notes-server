@@ -73,3 +73,25 @@ def test_tidying_never_fails_a_reading(tmp_path):
     good = tmp_path / "good.jpg"
     cv2.imwrite(str(good), page_on_a_table())
     assert main._tidied(good).name == "tidy.png"
+
+
+def test_a_leaning_fold_is_cut_where_it_is_furthest_out():
+    """Two pages of an open book; the fold between them leans. Nothing of the right page's left
+    end is cut away at the top, where the fold is furthest to the left."""
+    photo = np.full((1200, 1600, 3), 235, np.uint8)
+    for y in range(1200):
+        fold = 500 + y // 12  # 500 at the top, 600 at the bottom
+        photo[y, fold - 12:fold + 12] = (60, 60, 60)
+    for y in range(150, 1100, 60):
+        photo[y:y + 3, 640:1500] = (20, 20, 20)
+        photo[y:y + 3, 60:440] = (20, 20, 20)
+    x0, _, x1, _ = tidy.page_box(photo)
+    assert x0 <= 530 and x1 > 1500
+
+
+def test_a_photo_the_person_marked_themselves_is_not_cut(tmp_path):
+    source, cut, kept = tmp_path / "photo.png", tmp_path / "cut.png", tmp_path / "kept.png"
+    cv2.imwrite(str(source), page_on_a_table())
+    assert tidy.tidy(str(source), str(cut)) and tidy.tidy(str(source), str(kept), framed=True)
+    assert cv2.imread(str(kept)).shape[:2] == (1200, 1000)
+    assert cv2.imread(str(cut)).shape[0] < 1200

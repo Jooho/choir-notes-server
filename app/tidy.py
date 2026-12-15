@@ -70,6 +70,12 @@ def page_box(img: np.ndarray) -> tuple[int, int, int, int]:
             j += side
         # Paper again beyond the valley: cut at its darkest column. Else it is the edge: cut where it starts.
         cut = valley[int(np.argmin(profile[valley]))] if 0 <= j < n else valley[0]
+        # The fold of an open book leans in a photo: its darkest column over the whole height lies
+        # inside the page at one end of it, and cutting there took the beginning of the upper lines
+        # of music with it (clefs and the line that joins two staves gone, every staff read as a
+        # line of its own). The cut goes where the fold is furthest out.
+        if 0 <= j < n:
+            cut = _outermost(grey[y0:y1, x0:x1], cut, side, GUTTER * level)
         if side < 0:
             cut0 = cut
         else:
@@ -80,6 +86,24 @@ def page_box(img: np.ndarray) -> tuple[int, int, int, int]:
     if (box[2] - box[0]) * (box[3] - box[1]) < LEAST_KEPT * w * h:
         return whole
     return box
+
+
+def _outermost(page: np.ndarray, cut: int, side: int, dark: float, bands: int = 8) -> int:
+    """The fold followed down the page in `bands` strips: in each, its darkest column near `cut`;
+    the one furthest from the middle of the page (side -1: the leftmost, 1: the rightmost)."""
+    height, width = page.shape[:2]
+    reach = max(3, int(0.08 * width))
+    low, high = max(0, cut - reach), min(width, cut + reach + 1)
+    found = [cut]
+    for band in range(bands):
+        strip = page[band * height // bands:(band + 1) * height // bands, low:high]
+        if strip.shape[0] < 4 or strip.shape[1] < 3:
+            continue
+        profile = cv2.blur(np.percentile(strip, 75, axis=0).astype(np.float32).reshape(1, -1), (3, 1)).ravel()
+        at = int(np.argmin(profile))
+        if profile[at] < dark:
+            found.append(low + at)
+    return min(found) if side < 0 else max(found)
 
 
 def _paper(grey: np.ndarray) -> np.ndarray:
@@ -109,11 +133,12 @@ def without_show_through(img: np.ndarray) -> np.ndarray:
     return np.clip(out * 255, 0, 255).astype(np.uint8)
 
 
-def tidy(source: str, target: str) -> bool:
+def tidy(source: str, target: str, framed: bool = False) -> bool:
     """Writes the tidied picture of `source` to `target` (a PNG); False, and nothing written, when
-    the picture cannot be opened."""
+    the picture cannot be opened. `framed`: the person marked the music on the photo themselves;
+    then no page is looked for and nothing is cut away, only what shows through is wiped out."""
     img = cv2.imread(source, cv2.IMREAD_COLOR)
     if img is None:
         return False
-    x0, y0, x1, y1 = page_box(img)
+    x0, y0, x1, y1 = (0, 0, img.shape[1], img.shape[0]) if framed else page_box(img)
     return bool(cv2.imwrite(target, without_show_through(img[y0:y1, x0:x1])))
