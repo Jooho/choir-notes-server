@@ -1976,7 +1976,7 @@ GAP_REACH = 7.0
 GAP_PAD = 14  # white between two gaps on the sheet, pixels
 
 
-def _under_the_staves(reader, picture) -> list[dict]:
+def _under_the_staves(reader, picture, wanted=None) -> list[dict]:
     """The Korean words under the staves, read once more with nothing else in sight.
 
     On a page full of notes the reader passes over a syllable here and there (two or three in a
@@ -2004,7 +2004,7 @@ def _under_the_staves(reader, picture) -> list[dict]:
         at += end - top + GAP_PAD
     found = []
     for item in _boxes(reader(np.vstack(pieces)), 1.0):
-        if item["score"] < MIN_SCORE or not any(_hangul(ch) for ch in item["text"]):
+        if item["score"] < MIN_SCORE or not (wanted or (lambda text: any(_hangul(ch) for ch in text)))(item["text"]):
             continue
         spot = next((spot for spot in spots if spot[0] - GAP_PAD / 2 <= item["y"] <= spot[1] + GAP_PAD / 2), None)
         if spot is None:
@@ -2015,14 +2015,104 @@ def _under_the_staves(reader, picture) -> list[dict]:
     return found
 
 
-def _with_gaps(reader, picture, items: list[dict]) -> list[dict]:
+def _with_gaps(reader, picture, items: list[dict], wanted=None) -> list[dict]:
     """A Korean reading of a page, with what one more look under its staves adds (CHOIR_KOREAN_GAPS=0 leaves it out)."""
     import os
     if os.environ.get("CHOIR_KOREAN_GAPS", "1") == "0":
         return items
     try:
-        more = _under_the_staves(reader, picture)
+        more = _under_the_staves(reader, picture, wanted)
         return _merge([items, more]) if more else items
+    except Exception:
+        return items
+
+
+_GAP_HEADING = re.compile(r"^\W*(?:refrain|chorus|verses?|final|fine|coda|soprano|alto|tenor|bass|descant|cantor|all|choir)\b\W*$", re.I)
+
+
+def with_rooms_under(image_path: str, items: list[dict], staves: list[dict]) -> list[dict]:
+    """The words of a page that is not Korean, with what one more look at the rooms under its
+    staves adds (CHOIR_WORD_GAPS=0 leaves it out). As _under_the_staves, but the staves are the ones
+    the engine found (the lines of a photo are not level enough for _staff_bands), each room set
+    level by its staff's tilt. The page's own reading is never changed: a short piece joins a row
+    that reading already has, a whole line may stand where there was none, and headings and marks
+    are left out. Whoever calls keeps the result only when it fills in (see main._with_more_words):
+    a word found is not yet a word under the right note."""
+    try:
+        import cv2
+        import numpy as np
+        if _reader is None or len(staves) < 1 or sum(any(_hangul(ch) for ch in item["text"]) for item in items) >= 3:
+            return items
+        picture = cv2.imread(image_path)
+        if picture is None:
+            return items
+        high, wide = picture.shape[:2]
+        staves = sorted(staves, key=lambda box: box["top0"])
+        rooms = []  # (slope, where its top line is at x = 0, height)
+        for index, box in enumerate(staves):
+            run = max(1.0, box["x1"] - box["x0"])
+            slope = (box["bottom1"] - box["bottom0"]) / run
+            space = (box["bottom0"] - box["top0"] + box["bottom1"] - box["top1"]) / 8
+            top = box["bottom0"] - slope * box["x0"] + 0.25 * space
+            height = GAP_REACH * space
+            if index + 1 < len(staves):
+                below = staves[index + 1]
+                middle = (box["x0"] + box["x1"]) / 2
+                next_top = below["top0"] + (below["top1"] - below["top0"]) / max(1.0, below["x1"] - below["x0"]) * (middle - below["x0"])
+                height = min(height, next_top - 0.25 * space - (top + slope * middle))
+            if height >= 1.5 * space:
+                rooms.append((slope, top, int(height)))
+        if not rooms:
+            return items
+        white = np.full((GAP_PAD, wide) + picture.shape[2:], 255, np.uint8)
+        pieces, spots, at = [white], [], GAP_PAD
+        for slope, top, height in rooms:
+            level = cv2.warpAffine(picture, np.float32([[1, 0, 0], [slope, 1, top]]), (wide, height),
+                                   flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(255, 255, 255))
+            pieces += [level, white]
+            spots.append((at, at + height, slope, top))
+            at += height + GAP_PAD
+        found = []
+        for item in _boxes(_reader(np.vstack(pieces)), 1.0):
+            if item["score"] < MIN_SCORE or not any(ch.isalpha() for ch in item["text"]):
+                continue
+            spot = next((spot for spot in spots if spot[0] - GAP_PAD / 2 <= item["y"] <= spot[1] + GAP_PAD / 2), None)
+            if spot is None:
+                continue
+            start, _, slope, top = spot
+            middle = (item["left"] + item["right"]) / 2
+            for key in ("top", "bottom", "y"):
+                item[key] = round(item[key] - start + top + slope * middle, 1)
+            if item.get("slope") is not None:
+                item["slope"] = round(item["slope"] + slope, 4)
+            found.append(item)
+        # Only what stands where the page's own reading has nothing at all: a line read once is never replaced.
+        def free(item: dict) -> bool:
+            for other in items:
+                if min(item["right"], other["right"]) - max(item["left"], other["left"]) <= 0:
+                    continue
+                if abs(item["y"] - other["y"]) < 0.8 * max(item["height"], other["height"]):
+                    return False
+            return True
+        # A short piece joins a row the page's own reading already has (and takes its height, so
+        # that it is no verse of its own); only a whole line may stand where there was none.
+        # Headings and marks are never words to sing.
+        added = []
+        for item in found:
+            text = item["text"].strip()
+            if not free(item) or _marking(text) or _direction(text) or _GAP_HEADING.match(text) or text.isupper() and len(text) > 3:
+                continue
+            near = [other for other in items if abs(other["y"] - item["y"]) < 0.45 * max(item["height"], other["height"])
+                    and min(abs(other["left"] - item["right"]), abs(item["left"] - other["right"])) < 12 * item["height"]]
+            if near:
+                row = min(near, key=lambda other: min(abs(other["left"] - item["right"]), abs(item["left"] - other["right"])))
+                shift = row["y"] - item["y"]
+                for key in ("top", "bottom", "y"):
+                    item[key] = round(item[key] + shift, 1)
+                added.append(item)
+            elif sum(ch.isalpha() for ch in text) >= 8 and len(text.split()) >= 2:
+                added.append(item)
+        return items + added
     except Exception:
         return items
 

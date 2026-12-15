@@ -31,7 +31,7 @@ from .signs import without_agreed_lengths, without_section_edges
 from .page import tidy_title, words_to_sing
 from .regroup import misgrouped, well_grouped
 from .signs import find_signs
-from .lyrics import (_marking, add_lyrics, given_words, korean_title_lines, read_korean_text, read_text, share_with_alto,
+from .lyrics import (_marking, add_lyrics, given_words, korean_title_lines, read_korean_text, read_text, share_with_alto, with_rooms_under,
                      staff_labels, straighten, words_between_staves)
 
 API_KEY = os.environ.get("CHOIR_API_KEY", "")
@@ -56,6 +56,8 @@ MAX_WAITING = int(os.environ.get("CHOIR_MAX_WAITING", "8"))
 MAX_PER_HOUR = int(os.environ.get("CHOIR_MAX_PER_HOUR", "60"))
 # The quick look at a page before it is read (POST /layout) costs a second or two and is counted
 # apart: a person crops a page or two for every photo that is read (0 = no limit).
+# One more look at the rooms under the staves for words the first reading passed over (0 = off).
+WORD_GAPS = os.environ.get("CHOIR_WORD_GAPS", "1") != "0"
 LAYOUT_PER_HOUR = int(os.environ.get("CHOIR_LAYOUT_PER_HOUR", "600"))
 LAYOUT_MAX_WAITING = int(os.environ.get("CHOIR_LAYOUT_MAX_WAITING", "8"))
 # The looks run one at a time on a thread of their own: waiting looks never take the threads
@@ -569,6 +571,8 @@ async def analyze(request: Request, photo: UploadFile = File(...), words: str | 
         finally:
             _waiting -= 1
         song = await asyncio.get_running_loop().run_in_executor(None, _make_song, musicxml, layout, words, kind if kind in ("piano", "sing") else None)
+        if WORD_GAPS and READ_LYRICS and not given and not layout and deadline - time.monotonic() > 10:
+            song = await asyncio.get_running_loop().run_in_executor(None, _with_more_words, song, musicxml, words, read_image, kind if kind in ("piano", "sing") else None)
         if given and _no_words_hung(song) and deadline - time.monotonic() > 10:
             # The page came with its words, and none of them stands under a note: its words to
             # sing were not among them (Korean in a font the PDF cannot name letter by letter
@@ -581,6 +585,30 @@ async def analyze(request: Request, photo: UploadFile = File(...), words: str | 
     finally:
         # The photo and everything derived from it leave this machine with the answer.
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _with_more_words(song: dict, musicxml: Path, words: list[dict], image: Path, kind: str | None) -> dict:
+    """The song with what one more look at the rooms under the staves adds to its words, when that
+    only fills in: more syllables, no new line of words, no note more that carries two (a word
+    found is kept only where it also finds its note). Else the song as it was."""
+    try:
+        more = with_rooms_under(str(image), words, _every_staff(musicxml))
+        if len(more) == len(words):
+            return song
+        again = _make_song(musicxml, None, more, kind)
+
+        def told(one: dict) -> tuple[int, int]:
+            texts = [text for part in one.get("parts") or [] for note in part["notes"] for text in (note.get("lyrics") or {}).values()]
+            return len(texts), sum(1 for text in texts if len(text.split()) >= 2)
+
+        (before, crowded), (after, crowded_now) = told(song), told(again)
+        if after > before and crowded_now <= crowded and again.get("verses") == song.get("verses"):
+            again["title"], again["tempo"] = song.get("title", ""), song.get("tempo", again.get("tempo"))
+            log.info("one more look under the staves: %d more syllables", after - before)
+            return again
+    except Exception:
+        pass
+    return song
 
 
 def _no_words_hung(song: dict) -> bool:
