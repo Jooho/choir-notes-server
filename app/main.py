@@ -569,12 +569,46 @@ async def analyze(request: Request, photo: UploadFile = File(...), words: str | 
         finally:
             _waiting -= 1
         song = await asyncio.get_running_loop().run_in_executor(None, _make_song, musicxml, layout, words, kind if kind in ("piano", "sing") else None)
+        if given and _no_words_hung(song) and deadline - time.monotonic() > 10:
+            # The page came with its words, and none of them stands under a note: its words to
+            # sing were not among them (Korean in a font the PDF cannot name letter by letter
+            # comes out as nothing, while chord names and "Pno." come out well). The picture has
+            # them all: it is read like a photo, and that reading is kept when it does give words.
+            song = await _read_off_the_picture(song, musicxml, layout, read_image, kind if kind in ("piano", "sing") else None)
         song["analysisSeconds"] = round(time.monotonic() - started, 1)
         log.info("photo read in %.1f s", song["analysisSeconds"])
         return song
     finally:
         # The photo and everything derived from it leave this machine with the answer.
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _no_words_hung(song: dict) -> bool:
+    """A song to sing without a single word under its notes."""
+    return song.get("layout") != "piano" and not any(note.get("lyrics") for part in song.get("parts") or []
+                                                     for note in part.get("notes") or [])
+
+
+async def _read_off_the_picture(song: dict, musicxml: Path, layout: dict | None, image: Path, kind: str | None) -> dict:
+    """The song made once more with the words read off the picture; the song as it was when that gives no words either."""
+    loop = asyncio.get_running_loop()
+    try:
+        words = await loop.run_in_executor(None, read_text, str(image))
+        if layout:
+            words = await loop.run_in_executor(None, read_korean_text, str(image)) or words
+        if not words:
+            return song
+        again = await loop.run_in_executor(None, _make_song, musicxml, layout, words, kind)
+    except Exception as error:  # never worth losing the page for
+        log.warning("the words could not be read off the picture: %s", error)
+        return song
+    if _no_words_hung(again):
+        return song
+    for exact in ("title", "tempo"):  # what the page's own text said stays
+        if song.get(exact):
+            again[exact] = song[exact]
+    log.info("the words that came with the page held none to sing; read them off the picture instead")
+    return again
 
 
 def _no_headings(image: Path) -> dict:

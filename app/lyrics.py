@@ -1944,6 +1944,89 @@ def _other_size(reader, picture, first: list[dict]) -> list[dict]:
     return _merge(readings)
 
 
+def _staff_bands(picture) -> list[tuple[float, float, float]]:
+    """The staves of an upright page, found from its long level lines alone: (top line, bottom
+    line, space between two lines), top one first. Nothing on a page whose lines bend or tilt."""
+    import cv2
+    import numpy as np
+    gray = cv2.cvtColor(picture, cv2.COLOR_BGR2GRAY) if picture.ndim == 3 else picture
+    _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    high, wide = ink.shape
+    level = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(20, wide // 9)), np.uint8))
+    rows = np.flatnonzero(np.count_nonzero(level, axis=1) > 0.25 * wide)
+    if not len(rows):
+        return []
+    lines = [float(np.mean(run)) for run in np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1) if len(run)]
+    bands = []
+    at = 0
+    while at + 4 < len(lines):
+        gaps = np.diff(lines[at:at + 5])
+        space = float(np.median(gaps))
+        if 3 <= space <= high / 35 and max(abs(gaps - space)) <= max(1.5, 0.2 * space):
+            bands.append((lines[at], lines[at + 4], space))
+            at += 5
+        else:
+            at += 1
+    return bands
+
+
+# The room under a staff where words to sing stand: from a quarter of a space under its bottom
+# line down to the next staff, seven spaces at most.
+GAP_REACH = 7.0
+GAP_PAD = 14  # white between two gaps on the sheet, pixels
+
+
+def _under_the_staves(reader, picture) -> list[dict]:
+    """The Korean words under the staves, read once more with nothing else in sight.
+
+    On a page full of notes the reader passes over a syllable here and there (two or three in a
+    hundred on a clean page, at two sizes). The rooms under the staves, cut out and stacked on
+    one white sheet, are read in one more look, which costs about as much as the look at another
+    size and finds most of what was passed over. Only lines with Korean in them are taken, put
+    back where they stand on the page. [] where no staves are found (see _staff_bands)."""
+    import numpy as np
+    bands = _staff_bands(picture)
+    high, wide = picture.shape[:2]
+    rooms = []
+    for index, (_, bottom, space) in enumerate(bands):
+        top = max(0, int(bottom + 0.25 * space))
+        end = min(high, int(bottom + GAP_REACH * space),
+                  int(bands[index + 1][0] - 0.25 * space) if index + 1 < len(bands) else high)
+        if end - top >= 1.5 * space:
+            rooms.append((top, end))
+    if not rooms:
+        return []
+    white = np.full((GAP_PAD, wide) + picture.shape[2:], 255, np.uint8)
+    pieces, spots, at = [white], [], GAP_PAD
+    for top, end in rooms:
+        pieces += [picture[top:end], white]
+        spots.append((at, at + end - top, top))
+        at += end - top + GAP_PAD
+    found = []
+    for item in _boxes(reader(np.vstack(pieces)), 1.0):
+        if item["score"] < MIN_SCORE or not any(_hangul(ch) for ch in item["text"]):
+            continue
+        spot = next((spot for spot in spots if spot[0] - GAP_PAD / 2 <= item["y"] <= spot[1] + GAP_PAD / 2), None)
+        if spot is None:
+            continue
+        for key in ("top", "bottom", "y"):
+            item[key] = round(item[key] + spot[2] - spot[0], 1)
+        found.append(item)
+    return found
+
+
+def _with_gaps(reader, picture, items: list[dict]) -> list[dict]:
+    """A Korean reading of a page, with what one more look under its staves adds (CHOIR_KOREAN_GAPS=0 leaves it out)."""
+    import os
+    if os.environ.get("CHOIR_KOREAN_GAPS", "1") == "0":
+        return items
+    try:
+        more = _under_the_staves(reader, picture)
+        return _merge([items, more]) if more else items
+    except Exception:
+        return items
+
+
 def read_text(image_path: str) -> list[dict]:
     """Run the text reader on the photo. Returns [] when it is missing or fails.
     The reader skips a different word or line each time, so the photo is read at two
@@ -1972,7 +2055,10 @@ def read_text(image_path: str) -> list[dict]:
                 _last_look.update(mark=_file_mark(image_path), items=again, taken=taken)
             except Exception:
                 pass
-        return _row_ends(reader, picture, _other_size(reader, picture, first))
+        words = _other_size(reader, picture, first)
+        if reader is not _reader:  # Korean: one more look under the staves
+            words = _with_gaps(reader, picture, words)
+        return _row_ends(reader, picture, words)
     except Exception:
         return []
 
@@ -2134,7 +2220,7 @@ def read_korean_text(image_path: str) -> list[dict] | None:
             _last_look.update(mark=_file_mark(image_path), items=look, taken=False)
         if not _mostly_korean(look, crowded=True) and not _korean_under_the_staves(look, _noted_layout(image_path)):
             return None
-        return _other_size(korean, picture, look)
+        return _with_gaps(korean, picture, _other_size(korean, picture, look))
     except Exception:
         return None
 
