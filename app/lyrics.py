@@ -580,6 +580,14 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
         straight = _bend_of(system, staves)
         tilt = 0.0 if straight else page_slope
 
+        def leaning(item: dict) -> float:
+            # How words lean where this piece stands: as the page does, and on a bent page as the
+            # staves do there (at the edge of an open book the end of a row falls away steeply).
+            if not straight or item["right"] - item["left"] < 1:
+                return page_slope
+            y = item.get("y", (item["top"] + item["bottom"]) / 2)
+            return (straight(item["left"], y) - straight(item["right"], y)) / (item["right"] - item["left"])
+
         def between(slope: float) -> list[dict]:
             # Slide every line along the tilt of the page to the middle of the system, so
             # the pieces of one row of words land on the same height. One tilt for all:
@@ -588,7 +596,7 @@ def add_lyrics(song: dict, musicxml: str, items: list[dict], layout: dict | None
             for item in items:
                 if item["score"] < MIN_SCORE:
                     continue
-                if item.get("slope") is not None and abs(item["slope"] - page_slope) > 0.15:
+                if item.get("slope") is not None and abs(item["slope"] - leaning(item)) > 0.15:
                     continue  # written at another angle: a different sheet lying under the score
                 if item["right"] < reach_left or item["left"] > reach_right:
                     continue  # beside the music: a note in the margin, the desk
@@ -874,13 +882,15 @@ def _places(notes: list[dict], heads: list[dict], exact: bool, left: float, righ
     `heads` are the note heads the engine saw in that measure of the staff. A head is one note's
     place only where the page is exact (a choir page, or words that came as text): the same pitch
     sung twice has two heads, and a note that only holds on a tie has a head too, which is not the
-    place of the note after it. (Photos of hymns are left as they were: there heads and words are
-    less sure.) A note without a head of its own stands where its beat falls between `left` and `right`.
+    place of the note after it. On a photo the heads are as sure as that too: every note takes a head of
+    its own, in order (once the same pitch sung three times in a row stood on one head, and a row short of
+    a word slid along a note). A note without a head of its own stands where its beat falls between
+    `left` and `right`.
 
     `columns` is given for a choir page (see _columns): where the notes of this singer stand in
     the measure, by their beats. A note then stands there."""
     targets = notes if held else (_singable(notes) or notes)
-    walk = notes if exact else targets
+    walk = notes
     spots = sorted(heads, key=lambda n: n["x"])
     top_voice = [s for s in spots if s["voice"] == min(v["voice"] for v in spots)]
     if len(top_voice) >= len(walk):
@@ -896,8 +906,7 @@ def _places(notes: list[dict], heads: list[dict], exact: bool, left: float, righ
         if match is not None:
             x = float(match["x"])
             after = x
-            if exact:
-                used.add(id(match))
+            used.add(id(match))
         if id(note) not in wanted:
             continue  # held over from the note before: its head is taken, no syllable starts here
         if x is None:
