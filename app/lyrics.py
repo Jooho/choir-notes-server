@@ -261,7 +261,8 @@ def _title(items: list[dict], first_staff_y: float, music: tuple[float, float] |
     arranged or owns the piece or for which voices it is (_CREDIT), a date, and a row that
     stands wholly right of the middle of the music (where the composer is printed). On a page
     sung in Korean a row without Korean is taken only when it is centred over the music and
-    no row with Korean is there: such a row is the composer's name more often than not.
+    no row with Korean is there, or it is plainly bigger than every row with Korean: such a row
+    is the composer's name more often than not.
     The number of the piece in its book is not part of its title ("8. 주 예수 나셨다").
     Of rows of about the same size the upper one is the title, the lower one its subtitle.
     """
@@ -321,7 +322,10 @@ def _title(items: list[dict], first_staff_y: float, music: tuple[float, float] |
             continue
         found.append((text, max(_height(item) for item in row), min(item["top"] for item in row), bool(hangul)))
     if korean and any(f[3] for f in found):
-        found = [f for f in found if f[3]]
+        # (A row without Korean that is plainly the biggest of all, over the middle, is the title all
+        # the same: "Flower Dance" in large letters with "고급 버전" small under it.)
+        biggest = max(f[1] for f in found if f[3])
+        found = [f for f in found if f[3] or f[1] >= 1.3 * biggest]
     if not found:
         return ""
     tallest = max(f[1] for f in found)
@@ -1108,6 +1112,11 @@ def _hang(rows: list[list[dict]], lines: list[dict], measures: list[dict], melod
             left, right = per_measure.get(here, []), per_measure.get(there, [])
             room_left, room_right = len(places.get(here) or []), len(places.get(there) or [])
             if not room_left or not room_right:
+                continue
+            # A measure that only holds on what was begun before (the long note a line ends on, tied over
+            # the barline) starts no syllable: the word printed at that barline stays with the note it is
+            # sung on ("and grace!___": "grace" on the note before the barline, held on after it).
+            if not all(any(note.get("tie") not in ("stop", "continue") for _, note in places[number]) for number in (here, there)):
                 continue
             # Notes that have this verse's words already (words printed once for every verse, hung
             # before the verses: "near;" and then "see," at the barline) are no room for more.
