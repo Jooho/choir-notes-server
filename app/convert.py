@@ -1168,3 +1168,60 @@ def without_empty_notes(song: dict, beats_per_measure: float) -> dict:
             note["id"] = f"{part['id']}{number}"
         part["notes"] = kept
     return song
+
+
+def without_note_from_open_tie(song: dict) -> dict:
+    """The song without the note the engine makes of a tie that comes from nowhere.
+
+    Where an ending begins ("2.", "Final") the note that is held over from the line before has a
+    short curve drawn in front of it, coming from nothing. The engine sometimes reads that curve as
+    a note of its own, of the same pitch and length, tied to the real one; in a staff where it reads
+    no such note it puts a rest of that length there, so that every staff of the measure is too long
+    by the same amount. Such a measure is put right: the made-up note and the rests go, and what
+    follows moves up. Only when every part of the measure begins that way and one of them has the
+    tied pair; any other measure that is too long is left as it was read."""
+    if song.get("layout") == "piano" or song.get("accompaniment") or not song.get("problems"):
+        return song
+    near = lambda a, b: abs(a - b) < 1e-6  # noqa: E731
+    for problem in list(song["problems"]):
+        extra = _num(problem.get("actual", 0) - problem.get("expected", 0))
+        measure = next((m for m in song.get("measures", []) if m["number"] == problem["measure"]), None)
+        if extra <= 0 or measure is None or not near(measure["length"], problem["actual"]):
+            continue
+        made_up, fits = [], True
+        for part in song.get("parts", []):
+            inside = [note for note in part["notes"] if note["measure"] == measure["number"]]
+            if not inside:
+                continue
+            first = inside[0]
+            if first["onset"] - measure["start"] >= extra - 1e-6:
+                continue  # a rest where the other staff has the made-up note
+            second = inside[1] if len(inside) > 1 else None
+            if (second and near(first["onset"], measure["start"]) and near(first["duration"], extra)
+                    and near(second["duration"], extra) and near(second["onset"], first["onset"] + extra)
+                    and first.get("midi") == second.get("midi") and first.get("tie") in ("start", "continue")
+                    and second.get("tie") in ("stop", "continue") and not first.get("chord")):
+                made_up.append((part, first, second))
+            else:
+                fits = False
+        if not fits or not made_up:
+            continue
+        for part, first, second in made_up:
+            held, on = first.get("tie") == "continue", second.get("tie") == "continue"
+            second["tie"] = "continue" if held and on else "stop" if held else "start" if on else None
+            if first.get("lyrics") and not second.get("lyrics"):
+                second["lyrics"] = first["lyrics"]
+            part["notes"].remove(first)
+        for part in song.get("parts", []):
+            for number, note in enumerate(part["notes"]):
+                note["id"] = f"{part['id']}{number}"
+                if note["measure"] >= measure["number"]:
+                    note["onset"] = _num(note["onset"] - extra)
+                    if note["measure"] == measure["number"]:
+                        note["beat"] = _num(note["beat"] - extra)
+        measure["length"] = _num(measure["length"] - extra)
+        for later in song["measures"]:
+            if later["number"] > measure["number"]:
+                later["start"] = _num(later["start"] - extra)
+        song["problems"].remove(problem)
+    return song

@@ -113,6 +113,9 @@ def _slope(systems: list[dict]) -> float:
     return max(-0.2, min(0.2, slope))
 
 
+_HELD_LINE = re.compile(r"[_\u2012-\u2015\uff3f]+$")
+
+
 def _hangul(ch: str) -> bool:
     return "\uac00" <= ch <= "\ud7a3"
 
@@ -185,6 +188,8 @@ def _tokens(text: str, left: float, right: float, places: list | None = None, he
                     tokens[-1]["text"] += "-"
                 continue
             piece = re.sub(r"[.·]+(-?)$", r"\1", piece) if piece.endswith(("..", ".-", "·", "·-")) else piece
+            # The line drawn after a word that is held on ("place.___", "you.—") is no letter of it.
+            piece = _HELD_LINE.sub("", piece) or piece
             # A long syllable also says where its first and last letters stand: one held over several
             # notes is printed from its note on to the right, and its middle is then nowhere near the note.
             letters = [at for at, ch in enumerate(piece) if ch.isalnum()]

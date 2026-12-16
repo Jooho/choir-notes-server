@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
 from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 
-from .convert import musicxml_to_song
+from .convert import musicxml_to_song, without_note_from_open_tie
 from .headings import find_headings
 from .oddities import look as odd_readings
 from .signs import without_agreed_lengths, without_section_edges
@@ -507,6 +507,10 @@ def _make_song(musicxml: Path, layout: dict | None, words: list[dict], kind: str
         if hymn and hymn.get("voices") == "choir":
             share_with_alto(song)
     except Exception:  # words are a bonus; the notes are what matters
+        pass
+    try:  # a tie that comes from nowhere, read as a note of its own (where an ending begins)
+        song = without_note_from_open_tie(song)
+    except Exception:
         pass
     try:  # readings that look wrong, said so the app can show where to look (docs/api.md, doubts)
         known = {(doubt["measure"], doubt.get("reason")) for doubt in song.get("doubts", [])}
